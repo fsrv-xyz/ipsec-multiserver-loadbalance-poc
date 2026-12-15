@@ -4,6 +4,7 @@
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
+#include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/pkt_cls.h>
 #include <linux/udp.h>
@@ -12,10 +13,9 @@
 
 // The maps are pinned under their names in /sys/fs/bpf and outlive the program: loading it again keeps what they hold.
 
-#define L4 (sizeof(struct ethhdr) + sizeof(struct ipv6hdr))
-#define PAYLOAD (L4 + sizeof(struct udphdr))
 #define BUCKETS 16
 
+// By address, an IPv4 one as IPv4-mapped IPv6 address, ::ffff:a.b.c.d.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
@@ -57,26 +57,44 @@ static __u32 bucket(const struct in6_addr *addr)
 SEC("tc")
 int steer(struct __sk_buff *skb)
 {
-	struct ipv6hdr ip6;
+	struct in6_addr src = {};
 	struct udphdr udp;
-	__u32 marker, *mark;
+	__u32 l4, marker, *mark;
 	__u64 spi = 0;
+	__u8 proto;
 
-	if (skb->protocol != bpf_htons(ETH_P_IPV6) ||
-	    bpf_skb_load_bytes(skb, sizeof(struct ethhdr), &ip6, sizeof(ip6)))
+	if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr ip6;
+
+		if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip6, sizeof(ip6)))
+			return TC_ACT_OK;
+		src = ip6.saddr;
+		proto = ip6.nexthdr;
+		l4 = ETH_HLEN + sizeof(ip6);
+	} else if (skb->protocol == bpf_htons(ETH_P_IP)) {
+		struct iphdr ip;
+
+		if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip, sizeof(ip)))
+			return TC_ACT_OK;
+		src.in6_u.u6_addr32[2] = bpf_htonl(0xffff);
+		src.in6_u.u6_addr32[3] = ip.saddr;
+		proto = ip.protocol;
+		l4 = ETH_HLEN + ip.ihl * 4;
+	} else {
 		return TC_ACT_OK;
+	}
 
-	if (ip6.nexthdr == IPPROTO_ESP) {
-		bpf_skb_load_bytes(skb, L4, &spi, 4);
-	} else if (ip6.nexthdr == IPPROTO_UDP && !bpf_skb_load_bytes(skb, L4, &udp, sizeof(udp))) {
+	if (proto == IPPROTO_ESP) {
+		bpf_skb_load_bytes(skb, l4, &spi, 4);
+	} else if (proto == IPPROTO_UDP && !bpf_skb_load_bytes(skb, l4, &udp, sizeof(udp))) {
 		if (udp.dest == bpf_htons(500)) {
-			bpf_skb_load_bytes(skb, PAYLOAD, &spi, 8);
-		} else if (udp.dest == bpf_htons(4500) && !bpf_skb_load_bytes(skb, PAYLOAD, &marker, 4)) {
+			bpf_skb_load_bytes(skb, l4 + sizeof(udp), &spi, 8);
+		} else if (udp.dest == bpf_htons(4500) && !bpf_skb_load_bytes(skb, l4 + sizeof(udp), &marker, 4)) {
 			// IKE behind a zero non-ESP marker (RFC 3948), ESP in UDP otherwise.
 			if (marker)
 				spi = marker;
 			else
-				bpf_skb_load_bytes(skb, PAYLOAD + 4, &spi, 8);
+				bpf_skb_load_bytes(skb, l4 + sizeof(udp) + 4, &spi, 8);
 		}
 	}
 	if (!spi)
@@ -84,9 +102,9 @@ int steer(struct __sk_buff *skb)
 
 	mark = bpf_map_lookup_elem(&steer_sas, &spi);
 	if (!mark)
-		mark = bpf_map_lookup_elem(&steer_clients, &ip6.saddr);
+		mark = bpf_map_lookup_elem(&steer_clients, &src);
 	if (!mark) {
-		__u32 i = bucket(&ip6.saddr);
+		__u32 i = bucket(&src);
 
 		mark = bpf_map_lookup_elem(&steer_buckets, &i);
 	}

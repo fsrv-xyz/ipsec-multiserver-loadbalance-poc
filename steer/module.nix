@@ -5,11 +5,13 @@ let
   cfg = config.services.steer;
   steer = pkgs.callPackage ./package.nix { };
   device = "sys-subsystem-net-devices-${utils.escapeSystemdPath cfg.interface}.device";
-  rule = op: table: "ip -6 rule ${op} fwmark ${toString table} lookup ${toString table}";
+  rules = op: suffix: lib.concatMapStrings (table: lib.concatMapStrings (family: ''
+    ip -${family} rule ${op} fwmark ${toString table} lookup ${toString table}${suffix}
+  '') [ "4" "6" ]) cfg.tables;
   cleanup = ''
     bpftool net detach tcx_ingress dev ${cfg.interface} 2>/dev/null || true
     rm -f /sys/fs/bpf/steer
-  '' + lib.concatMapStrings (table: "${rule "del" table} 2>/dev/null || true\n") cfg.tables;
+  '' + rules "del" " 2>/dev/null || true";
 in
 {
   options.services.steer = {
@@ -44,7 +46,7 @@ in
       script = cleanup + ''
         bpftool prog load ${steer} /sys/fs/bpf/steer
         bpftool net attach tcx_ingress pinned /sys/fs/bpf/steer dev ${cfg.interface}
-      '' + lib.concatMapStrings (table: "${rule "add" table}\n") cfg.tables;
+      '' + rules "add" "";
     };
 
     # A connection per concentrator, whose spis sends a line for each SPI that comes or goes.
