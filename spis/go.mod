@@ -1,4 +1,4 @@
-module ipsec-umbastel-champ/spis
+module github.com/fsrv-xyz/ipsec-multiserver-loadbalance-poc/spis
 
 go 1.27.4
 
