@@ -59,8 +59,11 @@ per family.
 ## The modules
 
 ```nix
+# flake.nix
+inputs.ipsec-multiserver-loadbalance-poc.url = "github:fsrv-xyz/ipsec-multiserver-loadbalance-poc";
+
 # in each host's modules
-imports = [ inputs.ipsec-umbastel-champ.nixosModules.default ];
+imports = [ inputs.ipsec-multiserver-loadbalance-poc.nixosModules.default ];
 
 # the router: the link the clients come in on, and a mark and routing table per concentrator
 services.steer = { interface = "clients"; tables = [ 101 102 103 ]; };
