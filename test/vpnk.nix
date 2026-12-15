@@ -10,7 +10,6 @@ let
       down-client-v6) ${pkgs.iproute2}/bin/ip -6 route del "$PLUTO_PEER_CLIENT" dev lo table 100 ;;
     esac
   '';
-  spis = pkgs.callPackage ../spis/package.nix { };
 in
 {
   virtualisation.interfaces = { outside.vlan = 2; inside.vlan = 3; };
@@ -25,6 +24,14 @@ in
   environment.systemPackages = [ pkgs.strongswan ];
   services.strongswan-swanctl = {
     enable = true;
+    # Its own range of inbound ESP SPIs, by which the router's map tells the VPNKs apart. strongSwan reads the bounds
+    # as signed 32-bit numbers and falls back to its default for larger ones, such as 0xc1000000.
+    strongswan.extraConfig = ''
+      charon {
+        spi_min = 0x${toString n}0000000
+        spi_max = 0x${toString n}fffffff
+      }
+    '';
     # A connection and a pool of one per client identity, the same on every VPNK: a pool hands out its next free
     # address, not the one asked for.
     swanctl = {
@@ -40,17 +47,7 @@ in
     };
   };
 
-  systemd.services.spis = {
-    wantedBy = [ "multi-user.target" ];
-    after = [ "strongswan-swanctl.service" ];
-    # It starts over, from a full list, when charon or the router goes away, however often.
-    unitConfig.StartLimitIntervalSec = 0;
-    serviceConfig = {
-      ExecStart = "${spis}/bin/spis -router [2001:db8:2::1]:4711 -mark ${toString (100 + n)}";
-      Restart = "always";
-      RestartSec = 1;
-    };
-  };
+  services.spis = { router = "[2001:db8:2::1]:4711"; mark = 100 + n; };
 
   services.bird = {
     enable = true;

@@ -1,0 +1,73 @@
+# services.steer: marks the IKE and ESP packets that come in on a link for the routing table of the VPN concentrator
+# that is to get them (steer.c), and takes the SPIs the concentrators' spis report.
+{ config, lib, pkgs, utils, ... }:
+let
+  cfg = config.services.steer;
+  steer = pkgs.callPackage ./package.nix { };
+  device = "sys-subsystem-net-devices-${utils.escapeSystemdPath cfg.interface}.device";
+  rule = op: table: "ip -6 rule ${op} fwmark ${toString table} lookup ${toString table}";
+  cleanup = ''
+    bpftool net detach tcx_ingress dev ${cfg.interface} 2>/dev/null || true
+    rm -f /sys/fs/bpf/steer
+  '' + lib.concatMapStrings (table: "${rule "del" table} 2>/dev/null || true\n") cfg.tables;
+in
+{
+  options.services.steer = {
+    interface = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "The link the clients' packets come in on.";
+    };
+    tables = lib.mkOption {
+      type = lib.types.listOf lib.types.ints.positive;
+      default = [ ];
+      description = "The marks of the concentrators, each sending packets to the routing table of the same number.";
+    };
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 4711;
+      description = "The TCP port the concentrators' spis report to.";
+    };
+  };
+
+  config = lib.mkIf (cfg.interface != null) {
+    environment.systemPackages = [ pkgs.bpftools ];
+
+    systemd.services.steer = {
+      wantedBy = [ "multi-user.target" ];
+      bindsTo = [ device ];
+      after = [ device ];
+      path = [ pkgs.bpftools pkgs.iproute2 ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      # Before as well as after: a stop with the link gone leaves the pin behind.
+      preStop = cleanup;
+      script = cleanup + ''
+        bpftool prog load ${steer} /sys/fs/bpf/steer
+        bpftool net attach tcx_ingress pinned /sys/fs/bpf/steer dev ${cfg.interface}
+      '' + lib.concatMapStrings (table: "${rule "add" table}\n") cfg.tables;
+    };
+
+    # A connection per concentrator, whose spis sends a line for each SPI that comes or goes.
+    systemd.sockets.steer-sas = {
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ (toString cfg.port) ];
+      socketConfig.Accept = true;
+    };
+    systemd.services."steer-sas@" = {
+      requires = [ "steer.service" ];
+      after = [ "steer.service" ];
+      path = [ pkgs.bpftools ];
+      serviceConfig = { StandardInput = "socket"; StandardOutput = "journal"; StandardError = "journal"; };
+      script = ''
+        bytes() { echo "$1" | sed "s/../& /g"; }
+        while read -r op key value; do
+          if [ "$op" = update ]; then
+            bpftool map update pinned /sys/fs/bpf/steer_sas key hex $(bytes "$key") value hex $(bytes "$value")
+          else
+            bpftool map delete pinned /sys/fs/bpf/steer_sas key hex $(bytes "$key")
+          fi
+        done
+      '';
+    };
+  };
+}

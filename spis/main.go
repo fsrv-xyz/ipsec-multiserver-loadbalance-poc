@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"strings"
@@ -41,6 +42,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	go func() {
+		// The router sends nothing: a read ends only when it closes the connection. Start over, so that it gets every
+		// SPI again.
+		io.Copy(io.Discard, conn)
+		log.Fatal("router closed the connection")
+	}()
 	value := hex.EncodeToString(binary.NativeEndian.AppendUint32(nil, uint32(*mark)))
 
 	held := map[string]bool{}
