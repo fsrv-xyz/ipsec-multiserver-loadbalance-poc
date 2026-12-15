@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797024251,
+        "narHash": "sha256-9VCZAHS3oQT7vzDKhjNkBHUmtvBx/83xRaDsR0+qYyc=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "5845f98838c97f955775009bea141c8e442b692c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "vici-watch": "vici-watch"
+      }
+    },
+    "vici-watch": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797204702,
+        "narHash": "sha256-7qdGHJl6gCQ2kYoHbm0Ee5Rbi/BLlsRp8F/SXGjyPfg=",
+        "ref": "refs/heads/main",
+        "rev": "e782db1a399c4f44b156462e982f187170125927",
+        "revCount": 23,
+        "type": "git",
+        "url": "https://ref.ci/fsrvcorp/networking/vici-watch"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://ref.ci/fsrvcorp/networking/vici-watch"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
