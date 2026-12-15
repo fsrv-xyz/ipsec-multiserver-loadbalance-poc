@@ -1,8 +1,8 @@
 # A VPN concentrator between the router (outside) and the internal network (inside). Each holds the service address the
-# client connects to, and the active one announces it to the router. vici-watch writes the client's address into table
-# 100, BIRD announces it to intern.
-{ n, active, psk, service, vip }:
-{ pkgs, ... }:
+# clients connect to; the router decides per client which one gets its packets. vici-watch writes the clients'
+# addresses into table 100, BIRD announces them to intern.
+{ n, psk, service, clients }:
+{ lib, pkgs, ... }:
 {
   virtualisation.interfaces = { outside.vlan = 2; inside.vlan = 3; };
   networking.interfaces.lo.ipv6.addresses = [ { address = service; prefixLength = 128; } ];
@@ -16,18 +16,18 @@
   environment.systemPackages = [ pkgs.strongswan ];
   services.strongswan-swanctl = {
     enable = true;
+    # A connection and a pool of one per client identity, the same on every VPNK: a pool hands out its next free
+    # address, not the one asked for.
     swanctl = {
-      connections.client = {
-        pools = [ "client" ];
-        # The client expects the same identity whichever VPNK holds the service address.
+      connections = lib.mapAttrs (name: _: {
+        pools = [ name ];
+        # The client expects the same identity whichever VPNK it reaches.
         local.psk = { auth = "psk"; id = "vpn.test"; };
-        remote.psk = { auth = "psk"; id = "client"; };
-        children.client.local_ts = [ "::/0" ];
-      };
-      # A pool of one per client identity, the same on every VPNK: a pool hands out its next free address, not the one
-      # asked for.
-      pools.client.addrs = "${vip}/128";
-      secrets.ike.client = psk;
+        remote.psk = { auth = "psk"; id = name; };
+        children.${name}.local_ts = [ "::/0" ];
+      }) clients;
+      pools = lib.mapAttrs (_: client: { addrs = "${client.vip}/128"; }) clients;
+      secrets.ike = lib.mapAttrs (name: _: psk name) clients;
     };
   };
 
@@ -44,18 +44,6 @@
         learn;
         scan time 5;
         ipv6 { import all; export none; };
-      }
-
-      protocol static service {
-        disabled ${if active then "no" else "yes"};
-        ipv6;
-        route ${service}/128 blackhole;
-      }
-
-      protocol bgp router {
-        local as 65001;
-        neighbor 2001:db8:2::1 as 65100;
-        ipv6 { import none; export where proto = "service"; };
       }
 
       protocol bgp intern {
