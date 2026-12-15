@@ -18,28 +18,7 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs",
-        "vici-watch": "vici-watch"
-      }
-    },
-    "vici-watch": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1797204702,
-        "narHash": "sha256-7qdGHJl6gCQ2kYoHbm0Ee5Rbi/BLlsRp8F/SXGjyPfg=",
-        "ref": "refs/heads/main",
-        "rev": "e782db1a399c4f44b156462e982f187170125927",
-        "revCount": 23,
-        "type": "git",
-        "url": "https://ref.ci/fsrvcorp/networking/vici-watch"
-      },
-      "original": {
-        "type": "git",
-        "url": "https://ref.ci/fsrvcorp/networking/vici-watch"
+        "nixpkgs": "nixpkgs"
       }
     }
   },

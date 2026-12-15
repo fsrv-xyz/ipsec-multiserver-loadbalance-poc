@@ -1,8 +1,17 @@
 # A VPN concentrator between the router (outside) and the internal network (inside). Each holds the service address the
-# clients connect to; the router decides per client which one gets its packets. vici-watch writes the clients'
-# addresses into table 100, BIRD announces them to intern.
+# clients connect to; the router decides per client which one gets its packets, and spis tells it which SAs are here.
+# updown writes the clients' addresses into table 100, BIRD announces them to intern.
 { n, psk, service, clients }:
 { lib, pkgs, ... }:
+let
+  updown = pkgs.writeShellScript "updown" ''
+    case "$PLUTO_VERB" in
+      up-client-v6) ${pkgs.iproute2}/bin/ip -6 route replace "$PLUTO_PEER_CLIENT" dev lo table 100 ;;
+      down-client-v6) ${pkgs.iproute2}/bin/ip -6 route del "$PLUTO_PEER_CLIENT" dev lo table 100 ;;
+    esac
+  '';
+  spis = pkgs.callPackage ../spis/package.nix { };
+in
 {
   virtualisation.interfaces = { outside.vlan = 2; inside.vlan = 3; };
   networking.interfaces.lo.ipv6.addresses = [ { address = service; prefixLength = 128; } ];
@@ -24,14 +33,25 @@
         # The client expects the same identity whichever VPNK it reaches.
         local.psk = { auth = "psk"; id = "vpn.test"; };
         remote.psk = { auth = "psk"; id = name; };
-        children.${name}.local_ts = [ "::/0" ];
+        children.${name} = { local_ts = [ "::/0" ]; updown = "${updown}"; };
       }) clients;
       pools = lib.mapAttrs (_: client: { addrs = "${client.vip}/128"; }) clients;
       secrets.ike = lib.mapAttrs (name: _: psk name) clients;
     };
   };
 
-  services.vici-watch = { enable = true; table = 100; };
+  systemd.services.spis = {
+    wantedBy = [ "multi-user.target" ];
+    after = [ "strongswan-swanctl.service" ];
+    # It starts over, from a full list, when charon or the router goes away, however often.
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = {
+      ExecStart = "${spis}/bin/spis -router [2001:db8:2::1]:4711 -mark ${toString (100 + n)}";
+      Restart = "always";
+      RestartSec = 1;
+    };
+  };
+
   services.bird = {
     enable = true;
     config = ''
