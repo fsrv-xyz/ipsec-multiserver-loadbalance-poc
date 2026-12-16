@@ -1,9 +1,24 @@
 name: test
 on: [push, pull_request]
 jobs:
-  flake-check:
+  # A runner of its own per VM test: on one, their VMs would starve each other.
+  vm-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [move, faults]
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - run: nix flake check -L
+      - run: nix build -L .#checks.x86_64-linux.${{ matrix.check }}
+  # The status main requires. A job whose needs failed is skipped, which counts as passed.
+  flake-check:
+    needs: vm-test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.vm-test.result }}" = success
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix flake check -L --no-build
