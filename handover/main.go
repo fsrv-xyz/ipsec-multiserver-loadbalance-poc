@@ -115,7 +115,7 @@ func confirm(to string, t transfer) (took, answered bool) {
 			err = json.NewDecoder(conn).Decode(&r)
 		}
 		conn.Close()
-		if err == nil {
+		if err == nil && (r.Error == "" || r.Error == errNotTaken.Error()) {
 			return r.Error == "", true
 		}
 	}
@@ -141,12 +141,15 @@ type daemon struct {
 	// opening of its FIFO.
 	sync.Mutex
 	vici *vici.Session
-	// SAs taken but not activated, whose source asked whether they were: a commit arriving after must not activate them.
-	asked map[ikeID]bool
+	// Takes waiting for their commit, true once their source asked whether it took the SA: no commit activates it then.
+	pending map[ikeID]bool
+	// When each SA taken here was activated: until its source can no longer ask, as the SA may since have been handed
+	// on or rekeyed.
+	took map[ikeID]time.Time
 }
 
 func serve(ha, charon, listen string) {
-	d := &daemon{store: store{sas: map[ikeID]*lineage{}}, asked: map[ikeID]bool{}}
+	d := &daemon{store: store{sas: map[ikeID]*lineage{}}, pending: map[ikeID]bool{}, took: map[ikeID]time.Time{}}
 	var err error
 	if d.charon, err = net.ResolveUDPAddr("udp", charon); err != nil {
 		log.Fatal(err)
@@ -237,6 +240,9 @@ func (d *daemon) locked(f func() error) error {
 }
 
 var errBusy = errors.New("an IKE or CHILD SA is being rekeyed")
+
+// What a target answers when it did not activate the SA; any other error is no answer.
+var errNotTaken = errors.New("did not take the SA")
 
 // give hands the IKE SA of that name over to the handover at to.
 func (d *daemon) give(name, to string) error {
@@ -394,6 +400,8 @@ func hand(to string, t transfer, before func() error) (sent bool, err error) {
 	if err := enc.Encode(true); err != nil {
 		return false, err
 	}
+	// Past this, the source asks instead: the target answers once it is done activating.
+	conn.SetDeadline(time.Now().Add(settle))
 	var r reply
 	if err := dec.Decode(&r); err != nil {
 		return true, err
@@ -416,7 +424,10 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 	}
 	var sa ikeSA
 	err := d.locked(func() (err error) {
-		sa, err = d.recreate(t)
+		if sa, err = d.recreate(t); err == nil {
+			d.pending[t.IKE] = false
+			delete(d.took, t.IKE)
+		}
 		return err
 	})
 	if err != nil {
@@ -427,28 +438,35 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 		err = dec.Decode(&commit)
 	}
 	return d.locked(func() error {
-		if err == nil && d.asked[t.IKE] {
+		if err == nil && d.pending[t.IKE] {
 			err = errors.New("the source asked before the commit came")
 		}
-		delete(d.asked, t.IKE)
+		delete(d.pending, t.IKE)
 		if err == nil {
 			err = d.activate(sa)
 		}
 		if err != nil {
 			d.discard(t.Name, t.IKE)
+			return err
 		}
-		return err
+		for id, at := range d.took {
+			if time.Since(at) > deadline+confirming {
+				delete(d.took, id)
+			}
+		}
+		d.took[t.IKE] = time.Now()
+		return nil
 	})
 }
 
-// holds tells a source whose commit went unanswered whether the SA is active here. If not yet, it will not be: the
-// passive copy goes once the source has its own back, as the detour sends here until then.
+// holds tells a source whose commit went unanswered whether this target activated the SA. If not yet, it will not:
+// the passive copy goes once the source has its own back, as the detour sends here until then.
 func (d *daemon) holds(t transfer) error {
-	if _, err := d.wait(t.Name, t.IKE, "ESTABLISHED", nil, "", 0); err == nil {
+	if _, ok := d.took[t.IKE]; ok {
 		return nil
 	}
-	if _, err := d.wait(t.Name, t.IKE, "PASSIVE", nil, "", 0); err == nil {
-		d.asked[t.IKE] = true
+	if asked, ok := d.pending[t.IKE]; ok && !asked {
+		d.pending[t.IKE] = true
 		time.AfterFunc(linger, func() {
 			d.locked(func() error {
 				d.discard(t.Name, t.IKE)
@@ -456,7 +474,7 @@ func (d *daemon) holds(t transfer) error {
 			})
 		})
 	}
-	return fmt.Errorf("%s does not have %s active", t.IKE, t.Name)
+	return errNotTaken
 }
 
 func (d *daemon) recreate(t transfer) (ikeSA, error) {
