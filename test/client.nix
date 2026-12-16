@@ -10,13 +10,14 @@
   };
   networking.defaultGateway6 = { address = "2001:db8:${toString lan}::1"; interface = "uplink"; };
   networking.defaultGateway = { address = "10.0.${toString lan}.1"; interface = "uplink"; };
-  environment.systemPackages = [ pkgs.strongswan pkgs.socat ];
+  environment.systemPackages = [ pkgs.strongswan pkgs.socat pkgs.iperf3 ];
   services.strongswan-swanctl = {
     enable = true;
     swanctl = {
       connections.vpn = {
         remote_addrs = [ service.${outer} ];
         vips = [ "::" "0.0.0.0" ];
+        dpd_delay = "2s";
         local.psk = { auth = "psk"; id = name; };
         remote.psk = { auth = "psk"; id = "vpn.test"; };
         # Connect again at once when the VPNK deletes the SA.

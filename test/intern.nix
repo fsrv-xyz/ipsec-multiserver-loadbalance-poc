@@ -7,7 +7,7 @@
     ipv6.addresses = [ { address = "2001:db8:3::1"; prefixLength = 64; } ];
     ipv4.addresses = [ { address = "10.0.3.1"; prefixLength = 24; } ];
   };
-  environment.systemPackages = [ pkgs.socat ];
+  environment.systemPackages = [ pkgs.socat pkgs.iperf3 ];
   services.bird = {
     enable = true;
     config = ''

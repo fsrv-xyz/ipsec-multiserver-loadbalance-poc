@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import re
 import struct
 import time
@@ -81,9 +82,17 @@ def lost(client):
     return sent - answered
 
 def move(old, new, client):
+    ours = client.succeed(f"{sas} | grep -o -e 'spi-in=[0-9a-f]*' -e 'spi-out=[0-9a-f]*' | cut -d= -f2").split()
     old.succeed(f"handover move {client.name} '[2001:db8:3::1{new.name[-1]}]:4712'")
     connected(new, client)
     old.fail(holds(client))
+    # Nothing of the client left at old: no ESP SA, no policy, no route.
+    old.fail("ip xfrm state | grep" + "".join(f" -e 'spi 0x{spi}'" for spi in ours))
+    old.fail(f"ip xfrm policy | grep -F -e '{vip[client]}/' -e '{vip4[client]}/'")
+    old.fail(f"ip route show table 100 | grep -F -e '{vip[client]} ' -e '{vip4[client]} '")
+
+def holders(client):
+    return [vpnk for vpnk in vpnks if vpnk.execute(holds(client))[0] == 0]
 
 def carries_on():
     before = int(intern.succeed("stat -c %s /tmp/rx"))
@@ -161,6 +170,69 @@ with subtest("refused"):
     vpnk1.succeed(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
     unchanged(before)
 
+def together(moves):
+    # Each handover in a unit of its own, all started at the same time.
+    when = int(vpnk1.succeed("date +%s%N")) + 2_000_000_000
+    for old, client, new in moves:
+        old.succeed(
+            f"rm -f /tmp/move-{client.name}; systemd-run --collect -E PATH=$PATH sh -c 'while [ $(date +%s%N) -lt {when} ]; do :; done;"
+            f" handover move {client.name} [2001:db8:3::1{new.name[-1]}]:4712;"
+            f" echo $? > /tmp/move-{client.name}'"
+        )
+    for old, client, new in moves:
+        old.wait_until_succeeds(f"test -s /tmp/move-{client.name}", timeout=60)
+        old.succeed(f"test $(cat /tmp/move-{client.name}) = 0")
+        connected(new, client)
+        assert holders(client) == [new], f"{client.name} is at {[vpnk.name for vpnk in holders(client)]}"
+
+with subtest("concurrent"):
+    # vpnk1 hands client1 and client4 over at once. Then, over inside links slowed to 300 ms, vpnk2 hands client1 to
+    # vpnk1 while vpnk1 hands client4 to vpnk2: neither waits for the other, and no SA ends up active twice.
+    before = {client: client.succeed(spi) for client in (client1, client2, client4)}
+    for client in before:
+        ping(client, 3000)
+    time.sleep(1)
+    together([(vpnk1, client1, vpnk2), (vpnk1, client4, vpnk2)])
+    move(vpnk2, vpnk1, client4)
+    for vpnk in (vpnk1, vpnk2):
+        vpnk.succeed("tc qdisc add dev inside root netem delay 300ms")
+    together([(vpnk2, client1, vpnk1), (vpnk1, client4, vpnk2)])
+    # Deleting netem drops what it holds back: first let it empty.
+    for vpnk in (vpnk1, vpnk2):
+        vpnk.succeed("tc qdisc change dev inside root netem delay 0ms")
+    time.sleep(1)
+    for vpnk in (vpnk1, vpnk2):
+        vpnk.succeed("tc qdisc del dev inside root")
+    move(vpnk2, vpnk1, client4)
+    unchanged(before)
+
+xfrm_errors = ("XfrmInStateSeqError", "XfrmInNoStates", "XfrmInTmplMismatch", "XfrmInNoPols", "XfrmOutNoStates")
+
+def xfrm(machine):
+    stat = dict(line.split() for line in machine.succeed("cat /proc/net/xfrm_stat").splitlines())
+    return {key: int(stat[key]) for key in xfrm_errors}
+
+with subtest("load"):
+    # 20 Mbit/s of UDP each way, into client1 and out of client4, while both go round the VPNKs: no datagram lost, no
+    # packet dropped as replayed or for want of an SA or policy.
+    intern.succeed("iperf3 -s -D -p 5201; iperf3 -s -D -p 5202")
+    watched = (client1, client4, *vpnks)
+    before = {machine: xfrm(machine) for machine in watched}
+    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 20M -l 1200 -t 25 -R -J -B {vip[client1]} > /tmp/down.json &")
+    client4.execute(f"iperf3 -c 10.0.3.1 -p 5202 -u -b 20M -l 1200 -t 25 -J -B {vip4[client4]} > /tmp/up.json &")
+    time.sleep(2)
+    for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
+        for client in (client1, client4):
+            move(old, new, client)
+    for client, direction in ((client1, "down"), (client4, "up")):
+        client.wait_until_succeeds(f"grep -q '\"end\"' /tmp/{direction}.json", timeout=90)
+        result = json.loads(client.succeed(f"cat /tmp/{direction}.json"))["end"]["sum"]
+        print(f"{client.name}: {result['lost_packets']} of {result['packets']} datagrams lost")
+        assert result["lost_packets"] == 0, f"{client.name} lost datagrams"
+    for machine in watched:
+        assert xfrm(machine) == before[machine], f"{machine.name}: {before[machine]}, then {xfrm(machine)}"
+    carries_on()
+
 def moved(old, new, movers, others=()):
     before = {client: client.succeed(spi) for client in (*movers, *others)}
     for client in before:
@@ -208,6 +280,31 @@ with subtest("rekey"):
     rekey("--child vpn", "spi-in")
     for client in (client1, client4):
         vpnk3.succeed(holds(client))
+    carries_on()
+
+with subtest("vpnk-rekey"):
+    # vpnk3 rekeys client1's and client4's CHILD SAs and hands them over to vpnk2 at once, while the CHILD SAs they
+    # replace still take what is under way: those stay behind. vpnk2 then rekeys their IKE and CHILD SAs and hands them
+    # over to vpnk3, their CHILD SAs stemming from two rekeyed IKE SAs.
+    for client in (client1, client4):
+        ping(client, 1500)
+    time.sleep(1)
+    for client in (client1, client4):
+        replaced = client.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").strip()
+        vpnk3.succeed(f"swanctl --rekey --child {client.name}")
+        client.wait_until_succeeds(f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF '{replaced}'")
+        move(vpnk3, vpnk2, client)
+    for client in (client1, client4):
+        for sa, field in ((f"--ike {client.name}", "initiator-spi"), (f"--child {client.name}", "spi-in")):
+            replaced = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
+            vpnk2.succeed(f"swanctl --rekey {sa}")
+            client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{replaced}'")
+        vpnk2.succeed(holds(client))
+    for client in (client1, client4):
+        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+        # The client lists the CHILD SA it replaced for 5 s more.
+        client.wait_until_succeeds(f"test $({sas} | grep -o spi-in= | wc -l) = 1")
+    moved(vpnk2, vpnk3, (client1, client4))
     carries_on()
 
 with subtest("nat"):
