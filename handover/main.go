@@ -241,7 +241,7 @@ func (d *daemon) give(name, to string) error {
 	}
 	if err != nil {
 		if det != nil {
-			det.undo()
+			det.clear()
 		}
 		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.activate(sa) }))
 	}

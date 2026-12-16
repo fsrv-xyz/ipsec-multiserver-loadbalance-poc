@@ -206,7 +206,10 @@ with subtest("concurrent"):
     move(vpnk2, vpnk1, client4)
     unchanged(before)
 
-xfrm_errors = ("XfrmInStateSeqError", "XfrmInNoStates", "XfrmInTmplMismatch", "XfrmInNoPols", "XfrmOutNoStates")
+xfrm_errors = (
+    "XfrmInStateSeqError", "XfrmInNoStates", "XfrmInTmplMismatch", "XfrmInNoPols", "XfrmOutNoStates", "XfrmOutPolDead",
+    "XfrmOutPolBlock", "XfrmOutBundleGenError",
+)
 
 def xfrm(machine):
     stat = dict(line.split() for line in machine.succeed("cat /proc/net/xfrm_stat").splitlines())
@@ -363,23 +366,34 @@ with subtest("lost-answer"):
     vpnk2.succeed(holds(client1))
 
 with subtest("forged"):
-    # Freshly handed over to vpnk3, which holds no answer to repeat, client1's IKE SA gets IKE headers with its SPIs and
-    # every message ID from 300 down, but garbage for a body: vpnk3 takes them for nothing, and client1's next rekey
-    # completes.
-    move(vpnk2, vpnk3, client1)
+    # While the router holds client1's own IKE messages back, vpnk3 takes client1 over and, holding no answer to repeat
+    # yet, gets IKE headers with its SPIs and every message ID from 300 down, garbage behind: it must take them for
+    # nothing, or it ignores client1's next requests once they pass again, and client1's rekey never completes.
     raw = client1.succeed(sas)
     spis = dict(re.findall(r"(initiator|responder)-spi=([0-9a-f]+)", raw))
+    local = dict(re.findall(r"(local-host)=([0-9a-f:]+)", raw))["local-host"]
     flags = "08" if "initiator=yes" in raw else "00"
     header = "".join(f"\\x{byte}" for byte in re.findall("..", spis["initiator"] + spis["responder"] + "2e2025" + flags))
+    router.succeed(
+        "nft add table inet hold; nft add chain inet hold forward '{ type filter hook forward priority 0; }';"
+        f" nft add rule inet hold forward ip6 saddr {local} udp dport 4500 drop"
+    )
+    ping(client1, 1500)
+    time.sleep(1)
+    move(vpnk2, vpnk3, client1)
+    # From client1's underlay address, past its tunnel, which takes everything from its own addresses.
     client1.succeed(
         f"for m in $(seq 300 -1 0); do printf '{header}'$(printf %08x $m | sed 's/../\\\\x&/g')'\\x00\\x00\\x00\\x5c\\x00\\x00\\x00\\x40'"
-        f"$(head -c 60 /dev/zero | tr '\\0' A) | socat -u - UDP6:[{service['v6']}]:500; done"
+        f"$(head -c 60 /dev/zero | tr '\\0' A) | socat -u - UDP6:[{service['v6']}]:500,bind=[{local}]; done"
     )
+    vpnk3.wait_until_succeeds("journalctl -u strongswan-swanctl | grep -q 'received message ID 300, expected'")
+    router.succeed("nft delete table inet hold")
     known = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").split()
     client1.succeed("swanctl --rekey --child vpn")
     client1.wait_until_succeeds(
-        f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF" + "".join(f" -e {spi}" for spi in known), timeout=30
+        f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF" + "".join(f" -e {spi}" for spi in known), timeout=60
     )
+    assert lost(client1) <= 50, "client1 lost more than 500 ms"
     vpnk3.succeed(holds(client1))
 
 with subtest("nat"):
