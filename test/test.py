@@ -336,6 +336,26 @@ with subtest("lost-answer"):
     assert lost(client1) <= 50, "client1 lost more than 500 ms"
     vpnk2.succeed(holds(client1))
 
+with subtest("forged"):
+    # Freshly handed over to vpnk3, which holds no answer to repeat, client1's IKE SA gets IKE headers with its SPIs and
+    # every message ID from 300 down, but garbage for a body: vpnk3 takes them for nothing, and client1's next rekey
+    # completes.
+    move(vpnk2, vpnk3, client1)
+    raw = client1.succeed(sas)
+    spis = dict(re.findall(r"(initiator|responder)-spi=([0-9a-f]+)", raw))
+    flags = "08" if "initiator=yes" in raw else "00"
+    header = "".join(f"\\x{byte}" for byte in re.findall("..", spis["initiator"] + spis["responder"] + "2e2025" + flags))
+    client1.succeed(
+        f"for m in $(seq 300 -1 0); do printf '{header}'$(printf %08x $m | sed 's/../\\\\x&/g')'\\x00\\x00\\x00\\x5c\\x00\\x00\\x00\\x40'"
+        f"$(head -c 60 /dev/zero | tr '\\0' A) | socat -u - UDP6:[{service['v6']}]:500; done"
+    )
+    known = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").split()
+    client1.succeed("swanctl --rekey --child vpn")
+    client1.wait_until_succeeds(
+        f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF" + "".join(f" -e {spi}" for spi in known), timeout=30
+    )
+    vpnk3.succeed(holds(client1))
+
 with subtest("nat"):
     # client2 and client3 come from the NAT's IPv4 address, with ESP in UDP. vpnk1 hands client3's SAs over to vpnk3,
     # client2's stay.
