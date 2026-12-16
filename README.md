@@ -200,6 +200,10 @@ Ad hoc, outside the test (2026-12-16, one run each):
   the same SAs and no ping lost; the target held nothing of a failed handover.
 - **`concurrent` lost one ping** of client4 out of 3000 once in nine runs, with no IKE or xfrm error logged; not
   followed up.
+- **TCP filling the link**, about 400 Mbit/s down to client1 and 550 up from client4, through six handovers: no
+  packet dropped by IPsec, but the retransmits rose from 1607 to 2699 down and from 1406 to 1928 up (1780 to 2484 and
+  1353 to 1788 in a second run), the handovers reordering what the source and the target forward. The connections
+  carried on.
 client1 at vpnk2 lost 10 to 13 while `steer` restarted. After the router's crash, every client was back 11 to 21 s
 after the crash, the router's boot included, once `spis` had started over (2026-12-15).
 
