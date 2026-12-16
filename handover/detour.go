@@ -65,7 +65,12 @@ func reroute(vips []net.IP, target net.IP) (*detour, error) {
 			return nil, fmt.Errorf("routing %s to %s: %w", vip, target, err)
 		}
 		d.routes = append(d.routes, r)
-		bypass := netlink.XfrmPolicy{Src: from, Dst: r.Dst, Dir: netlink.XFRM_DIR_OUT, Priority: 1, Action: netlink.XFRM_POLICY_ALLOW}
+		bypass := netlink.XfrmPolicy{
+			Src: from, Dst: r.Dst, Dir: netlink.XFRM_DIR_OUT, Priority: 1, Action: netlink.XFRM_POLICY_ALLOW,
+			// For unmarked packets, which all are: a policy of charon's mark and selector it would replace, whatever the
+			// priority (xfrm_policy_insert_list), and deleting it later would leave the SA without one.
+			Mark: &netlink.XfrmMark{Value: 0, Mask: 0xffffffff},
+		}
 		if err := netlink.XfrmPolicyUpdate(&bypass); err != nil {
 			d.clear()
 			return nil, fmt.Errorf("letting %s pass: %w", vip, err)
