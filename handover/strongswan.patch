@@ -106,3 +106,21 @@
  	return TRUE;
  }
  
+--- a/src/libcharon/sa/ikev2/task_manager_v2.c
++++ b/src/libcharon/sa/ikev2/task_manager_v2.c
+@@ -1834,6 +1834,15 @@
+ 	}
+ 
+ 	if (mid == this->responding.mid - 1 &&
++		!array_count(this->responding.packets) &&
++		this->ike_sa->get_state(this->ike_sa) == IKE_ESTABLISHED)
++	{	/* handed over by the ha plugin, which leaves the answer to the last
++		 * request behind: process it again */
++		this->responding.mid--;
++		return NEED_MORE;
++	}
++
++	if (mid == this->responding.mid - 1 &&
+ 		array_count(this->responding.packets))
+ 	{
+ 		if (!hash_message(msg, hash))

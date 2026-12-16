@@ -24,6 +24,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -42,7 +43,7 @@ const (
 	linger = 2 * time.Second
 	// For a whole transfer between two handovers.
 	deadline = 30 * time.Second
-	// How long a move waits for a CHILD SA being rekeyed.
+	// How long a move waits for an IKE or CHILD SA being rekeyed.
 	settle = 10 * time.Second
 )
 
@@ -201,7 +202,7 @@ func (d *daemon) locked(f func() error) error {
 	return f()
 }
 
-var errBusy = errors.New("a CHILD SA is being rekeyed")
+var errBusy = errors.New("an IKE or CHILD SA is being rekeyed")
 
 // give hands the IKE SA of that name over to the handover at to.
 func (d *daemon) give(name, to string) error {
@@ -243,10 +244,11 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 	if err != nil {
 		return ikeSA{}, transfer{}, err
 	}
-	if len(sas) != 1 || sas[0].state != "ESTABLISHED" {
-		return ikeSA{}, transfer{}, fmt.Errorf("%d IKE SAs named %s, not one established", len(sas), name)
+	established := slices.DeleteFunc(slices.Clone(sas), func(sa ikeSA) bool { return sa.state != "ESTABLISHED" })
+	if len(established) != 1 {
+		return ikeSA{}, transfer{}, fmt.Errorf("%d IKE SAs named %s established", len(established), name)
 	}
-	if sas[0].busy {
+	if len(sas) > 1 || sas[0].busy {
 		return ikeSA{}, transfer{}, errBusy
 	}
 	sa := sas[0]

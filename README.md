@@ -88,7 +88,10 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   SAs whose peer address hashes alike, and destroy the half-open ones among them. The patch also sends address changes
   (MOBIKE, NAT), which the plugin keeps to the node they happen on. Heartbeat and segments stay off: no ClusterIP.
   charon reads one command per opening of the FIFO and drops one written while it acts on another: `handover` repeats
-  each until it sees it take effect.
+  each until it sees it take effect. Last, the plugin hands over the message IDs but not the answer to the client's
+  last request: should that answer be lost, the target would ignore the client's repetition until the client gave up.
+  The patch has charon process such a repetition again (`task_manager_v2.c`), as it does every request that leaves no
+  rekeyed SA behind, which handover waits for.
 
 ## The modules
 
@@ -159,6 +162,7 @@ client.
 | `roam` | client1 and client4, handed over to vpnk3, change to addresses `steer_clients` does not hold, client1 over IPv6, client4 over IPv4. They stay at vpnk3 through the service address, losing at most 50 pings each. vpnk3 then hands them over to vpnk2 at the new addresses, no ping lost, SAs unchanged |
 | `rekey` | client1 and client4 rekey their IKE SA at vpnk2, which then hands them over to vpnk3, where they rekey their CHILD SA. Each rekey loses at most 50 pings, the handover none; client1's TCP connection carries on |
 | `vpnk-rekey` | vpnk3 rekeys client1's and client4's CHILD SAs and hands them over to vpnk2 at once, the replaced ones staying behind; vpnk2 rekeys their IKE and CHILD SAs and hands them over to vpnk3. Each rekey loses at most 50 pings, the handovers none |
+| `lost-answer` | client1 rekeys its CHILD SA at vpnk3, which loses its answer to client1's DELETE of the CHILD SA replaced, and hands client1 over to vpnk2 at once. vpnk2 answers the repeated DELETE: client1's next rekey completes within 30 s |
 | `nat` | vpnk1 hands client3 over to vpnk3, behind the IPv4 NAT, with ESP in UDP. client3 and client2, from the same address, lost no ping and keep their SAs; client2 stays at vpnk1 |
 | `nat-address` | the NAT changes its IPv4 address, which its clients do not notice. Afterwards vpnk1 and vpnk3 send to the new one; client2 and client3 lost at most 50 pings each. vpnk3 then hands client3 over to vpnk1, which sends to the new address too, no ping lost |
 | `spread` | the buckets are filled as above; every client connects again and lands where the hash of its sender address says: client1 at vpnk3, client4 at vpnk2, client2 and client3 together at vpnk1. The router forgets the SPIs of the SAs they left |
@@ -188,6 +192,8 @@ Ad hoc, outside the test (2026-12-16, one run each):
 - **Failures:** target's charon stopped; target's answers dropped after it took the transfer, so that the source gave
   up after 30 s; source crashed right after the handover. Each time the client stayed active at exactly one VPNK, with
   the same SAs and no ping lost; the target held nothing of a failed handover.
+- **`concurrent` lost one ping** of client4 out of 3000 once in nine runs, with no IKE or xfrm error logged; not
+  followed up.
 client1 at vpnk2 lost 10 to 13 while `steer` restarted. After the router's crash, every client was back 11 to 21 s
 after the crash, the router's boot included, once `spis` had started over (2026-12-15).
 

@@ -310,6 +310,32 @@ with subtest("vpnk-rekey"):
     moved(vpnk2, vpnk3, (client1, client4))
     carries_on()
 
+with subtest("lost-answer"):
+    # client1 rekeys its CHILD SA at vpnk3, whose answer to the DELETE of the CHILD SA replaced is lost. Handed over at
+    # once, vpnk2 gets client1's repeated DELETE: charon, patched, answers it again, though the answer is not handed
+    # over. Otherwise client1 would repeat it until it gave up, its IKE SA blocked meanwhile.
+    remote = vpnk3.succeed("swanctl --list-sas --ike client1 --raw | grep -o 'remote-host=[0-9a-f:]*'").strip().split("=")[1]
+    # INFORMATIONAL (37) answers (flag 0x20), behind the non-ESP marker's 4 zero bytes in UDP.
+    vpnk3.succeed(
+        "nft add table inet lose; nft add chain inet lose out '{ type filter hook output priority 0; }';"
+        f" nft add rule inet lose out ip6 daddr {remote} udp sport 4500 '@th,240,8 == 37' '@th,248,8 & 0x20 == 0x20'"
+        " counter drop"
+    )
+    ping(client1, 2500)
+    time.sleep(1)
+    client1.execute("swanctl --rekey --child vpn >/dev/null 2>&1 &")
+    vpnk3.wait_until_succeeds("nft list table inet lose | grep -q 'packets [1-9]'")
+    vpnk3.succeed("nft delete table inet lose")
+    move(vpnk3, vpnk2, client1)
+    # The next exchange waits for the DELETE's answer.
+    known = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").split()
+    client1.succeed("swanctl --rekey --child vpn")
+    client1.wait_until_succeeds(
+        f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF" + "".join(f" -e {spi}" for spi in known), timeout=30
+    )
+    assert lost(client1) <= 50, "client1 lost more than 500 ms"
+    vpnk2.succeed(holds(client1))
+
 with subtest("nat"):
     # client2 and client3 come from the NAT's IPv4 address, with ESP in UDP. vpnk1 hands client3's SAs over to vpnk3,
     # client2's stay.
