@@ -1,7 +1,8 @@
 with subtest("tcp-load"):
     # TCP as fast as it goes, down to client1 and up from client4, while both go round the VPNKs: both connections
-    # last, and no packet is dropped for want of an SA or policy. What the source still has queued toward the router
-    # when the target's first packets arrive, the client may drop as replayed (see the README's limits).
+    # last, and no packet is dropped for want of an SA or policy. A ping would share the ESP flow with the TCP data, and
+    # be dropped with it: the connections show the reach. What the source still had queued toward the router when the
+    # target's first packets came, a client may drop as replayed (see the README's limits).
     intern.succeed("iperf3 -s -D -p 5201; iperf3 -s -D -p 5202")
     watched = (client1, client4, *vpnks)
     before = {machine: xfrm(machine) for machine in watched}
@@ -10,7 +11,11 @@ with subtest("tcp-load"):
     time.sleep(2)
     for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
         for client in (client1, client4):
-            move(old, new, client)
+            old.succeed(f"handover move {client.name} '[2001:db8:3::1{new.name[-1]}]:4712'")
+            new.succeed(holds(client))
+            old.fail(holds(client))
+            replayed = xfrm(client)["XfrmInStateSeqError"] - before[client]["XfrmInStateSeqError"]
+            print(f"{client.name} to {new.name}: {replayed} dropped as replayed so far")
     for client, direction in ((client1, "down"), (client4, "up")):
         client.wait_until_succeeds(f"grep -q '\"end\"' /tmp/{direction}.json", timeout=90)
         result = json.loads(client.succeed(f"cat /tmp/{direction}.json"))
@@ -19,8 +24,9 @@ with subtest("tcp-load"):
         print(f"{client.name}: {sent['bits_per_second'] / 1e6:.0f} Mbit/s, {sent.get('retransmits')} retransmits")
     errors = {machine.name: {k: xfrm(machine)[k] - before[machine][k] for k in xfrm_errors} for machine in watched}
     print(f"xfrm errors: {errors}")
-    for counts in errors.values():
-        counts.pop("XfrmInStateSeqError")
+    for client in (client1, client4):
+        replayed = errors[client.name].pop("XfrmInStateSeqError")
+        assert replayed <= 100, f"{client.name} dropped {replayed} packets as replayed"
     assert all(not any(counts.values()) for counts in errors.values()), "packets dropped by IPsec"
 
 with subtest("many"):
@@ -46,7 +52,13 @@ with subtest("libreswan"):
         intern.wait_until_succeeds(f"ip -4 route show {vip4[client5]} | grep -qF 'via 10.0.3.1{new.name[-1]} '")
     assert lost(client5, 4) == 0, "client5 lost pings"
     assert client5.succeed(states) == before, "client5's SA changed"
-    vpnk1.succeed(f"{sas} | grep -F '{vip4[client5]}' | grep -q state=ESTABLISHED")
+    # IKE carries on with the last target: it rekeys client5's CHILD SA, then its IKE SA.
+    for kind, field in (("child", "spi-in"), ("ike", "initiator-spi")):
+        ids = f"{sas} | grep -F '{vip4[client5]}' | grep -o '{field}=[0-9a-f]*'"
+        rekeyed = vpnk1.succeed(ids).strip()
+        vpnk1.succeed(f"swanctl --rekey --{kind} client5")
+        vpnk1.wait_until_succeeds(f"{ids} | grep -qvxF '{rekeyed}'", timeout=30)
+    client5.succeed(f"ping -c 1 -W 2 -I {vip4[client5]} 10.0.3.1")
 
 with subtest("target-down"):
     # vpnk3's charon is stopped: the handover fails, and client1 stays at vpnk1, active, noticing nothing.
@@ -129,6 +141,29 @@ with subtest("lost-commit-answer"):
     connected(vpnk2, client1)
     gone(vpnk1, client1, ours)
     unchanged(before)
+
+with subtest("handed-on-before-asked"):
+    # vpnk2's answer to vpnk1's commit is lost, and before vpnk1 asks, vpnk2 hands client1 on to vpnk3: vpnk2 still
+    # answers that it took client1, and vpnk1 finishes. client1 ends up active at vpnk3 alone.
+    move(vpnk2, vpnk1, client1)
+    slow(vpnk1, 4712, "2s")
+    before = {client1: client1.succeed(spi)}
+    ours = spis_of(client1)
+    ping(client1, 5000)
+    time.sleep(1)
+    begin(vpnk1, client1, vpnk2)
+    vpnk1.wait_until_succeeds("ip -6 route show table 210 | grep -q .")
+    mute(vpnk2, connection_port(vpnk2))
+    unslow(vpnk1, 3)
+    vpnk2.wait_until_succeeds(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
+    vpnk2.succeed("handover move client1 '[2001:db8:3::13]:4712'")
+    assert ended(vpnk1) == 0, vpnk1.succeed("cat /tmp/move")
+    vpnk2.succeed("nft delete table inet mute")
+    assert holders(client1) == [vpnk3], f"client1 is at {[vpnk.name for vpnk in holders(client1)]}"
+    connected(vpnk3, client1)
+    gone(vpnk1, client1, ours)
+    unchanged(before)
+    move(vpnk3, vpnk2, client1)
 
 with subtest("lost-commit"):
     # vpnk2's commit never reaches vpnk3: vpnk3 drops its copy, and vpnk2, told so, keeps client1, active. vpnk3's
