@@ -40,8 +40,9 @@ const (
 	// What the source may still encrypt until the routers send the client's packets to the target: the client drops
 	// whatever arrives below the highest sequence number it has seen, less its replay window.
 	seqMargin = 1 << 20
-	// How long the source keeps its passive copy after taking the routes down, for intern to follow.
-	linger = 2 * time.Second
+	// How long the source keeps its passive copy after taking the routes down, for intern to follow: at least, until
+	// no packet for the client reached it for a while, and at most.
+	linger, lull, lingerMax = 2 * time.Second, 2 * time.Second, 15 * time.Second
 	// For a whole transfer between two handovers.
 	deadline = 30 * time.Second
 	// How long a move waits for an IKE or CHILD SA being rekeyed.
@@ -249,7 +250,7 @@ func (d *daemon) give(name, to string) error {
 	if err := d.locked(func() error { return d.withdraw(sa) }); err != nil {
 		return err
 	}
-	time.Sleep(linger)
+	det.drain(linger, lull, lingerMax)
 	d.store.remove(sa.id)
 	defer det.clear()
 	return d.locked(func() error { return d.terminate(sa.uid) })

@@ -82,7 +82,7 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   commits, and only then does the target activate the SAs: updown writes the client's routes, BIRD announces them,
   `spis` reports the SPIs and the router sends the client's packets to the target. Without the commit, the target
   deletes its copy and the source drops the detour and activates its own again. The source then takes its routes
-  down, waits 2 s for intern to follow, deletes its passive copy, which sends the client nothing, and the detour.
+  down, waits for intern to follow, deletes its passive copy, which sends the client nothing, and the detour.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
   sends as replayed. The target counts on from 2^20 above the source, past whatever the source still encrypts. A
   packet of the source that reached the client after one of the target would fall below the client's replay window;
@@ -247,8 +247,9 @@ deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs 
 - **A CHILD rekey loses 1 to 4 pings unless the SA is at the VPNK that unknown SPIs go to** (by `steer_clients` or the
   bucket, vpnk1 while the buckets are empty): the client sends with the new SPI before `spis` has reported it.
   Handovers put SAs elsewhere than that VPNK more often.
-- **The source waits a fixed 2 s** before it deletes its copy, for intern's route and the router's map to have moved
-  to the target. Nothing confirms that they have.
+- **The source waits for intern by the traffic it still gets** before it deletes its copy: at least 2 s, and until
+  no packet for the client has taken the detour for 2 s, at most 15 s. Should nothing come for the client for 2 s
+  while intern still routes to the source, what comes next is lost.
 - **A source may allocate an inbound SPI again that a handed-over SA still uses** elsewhere: both VPNKs then report it,
   and the router steers it to the last one.
 - **Not carried:** extended sequence numbers. `handover` refuses such SAs.

@@ -2,9 +2,13 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net"
+	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 )
 
 // Routes to the target for the client's addresses, looked up before charon's routes in table 220.
@@ -78,4 +82,44 @@ func (d *detour) clear() {
 	for _, r := range d.routes {
 		netlink.RouteDel(&r)
 	}
+}
+
+// drain waits until no packet for the client has taken the detour for quiet, at least for min and at most for max:
+// the routers may still send some to the source after it took its routes down.
+func (d *detour) drain(min, quiet, max time.Duration) {
+	start := time.Now()
+	for ; time.Since(start) < max; time.Sleep(100 * time.Millisecond) {
+		used, err := d.used()
+		if err != nil {
+			log.Print(err)
+			return
+		}
+		if time.Since(start) >= min && time.Since(used) >= quiet {
+			return
+		}
+	}
+	log.Printf("the detour still carried packets after %s", max)
+}
+
+// used tells when a packet last took one of the detour's policies, to the second: the kernel counts no more for a
+// policy that only lets packets pass.
+func (d *detour) used() (time.Time, error) {
+	req := nl.NewNetlinkRequest(nl.XFRM_MSG_GETPOLICY, unix.NLM_F_DUMP)
+	msgs, err := req.Execute(unix.NETLINK_XFRM, nl.XFRM_MSG_NEWPOLICY)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var last uint64
+	for _, m := range msgs {
+		info := nl.DeserializeXfrmUserpolicyInfo(m)
+		if info.Priority != 1 || info.Dir != uint8(netlink.XFRM_DIR_OUT) {
+			continue
+		}
+		for _, p := range d.bypasses {
+			if info.Sel.Daddr.ToIP().Equal(p.Dst.IP) && info.Curlft.UseTime > last {
+				last = info.Curlft.UseTime
+			}
+		}
+	}
+	return time.Unix(int64(last), 0), nil
 }
