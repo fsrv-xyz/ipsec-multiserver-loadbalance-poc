@@ -229,7 +229,7 @@ func (d *daemon) give(name, to string) error {
 		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.activate(sa) }))
 	}
 
-	if err := d.locked(func() error { return command("w" + sa.uid) }); err != nil {
+	if err := d.locked(func() error { return d.withdraw(sa) }); err != nil {
 		return err
 	}
 	time.Sleep(linger)
@@ -251,7 +251,7 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 	}
 	sa := sas[0]
 	if err := d.await(sa, "p", "PASSIVE"); err != nil {
-		return sa, transfer{}, fmt.Errorf("%w; %s stays here: %v", err, name, command("a"+sa.uid))
+		return sa, transfer{}, fmt.Errorf("%w; %s stays here: %v", err, name, d.activate(sa))
 	}
 	// Passive, its record no longer changes; one of its CHILD SAs may have been rekeyed just before.
 	t, err := d.snapshot(sa)
@@ -264,7 +264,7 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 }
 
 func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
-	sa, err := d.wait(sa.name, sa.id, "PASSIVE", nil)
+	sa, err := d.wait(sa.name, sa.id, "PASSIVE", nil, time.Second)
 	if err != nil {
 		return transfer{}, err
 	}
@@ -368,7 +368,7 @@ func (d *daemon) recreate(t transfer) (ikeSA, error) {
 			return ikeSA{}, err
 		}
 	}
-	sa, err := d.wait(t.Name, t.IKE, "PASSIVE", t.Inbound)
+	sa, err := d.wait(t.Name, t.IKE, "PASSIVE", t.Inbound, 5*time.Second)
 	if err == nil {
 		err = setReplays(t.Replay)
 	}
@@ -400,17 +400,57 @@ type ikeSA struct {
 	busy bool
 }
 
-// await sends charon the command for the IKE SA and waits for the state it leads to.
-func (d *daemon) await(sa ikeSA, op, state string) error {
-	if err := command(op + sa.uid); err != nil {
-		return err
+// tell sends charon the command for the IKE SA until done sees it take effect: charon reads one command per opening of
+// its FIFO and acts on it before it closes the FIFO, dropping what another writer has slipped in. The commands bear
+// repeating.
+func (d *daemon) tell(sa ikeSA, op string, done func() bool) error {
+	for try := 0; try < 10; try++ {
+		if try > 0 {
+			log.Printf("charon did not act on %s%s, repeating it", op, sa.uid)
+		}
+		if err := command(op + sa.uid); err != nil {
+			return err
+		}
+		if done() {
+			return nil
+		}
 	}
-	_, err := d.wait(sa.name, sa.id, state, nil)
-	return err
+	return fmt.Errorf("charon did not act on %s%s", op, sa.uid)
 }
 
-func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32) (ikeSA, error) {
-	for until := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+// await tells charon the command for the IKE SA and waits for the state it leads to.
+func (d *daemon) await(sa ikeSA, op, state string) error {
+	return d.tell(sa, op, func() bool {
+		_, err := d.wait(sa.name, sa.id, state, nil, time.Second)
+		return err == nil
+	})
+}
+
+// withdraw has charon report the CHILD SAs of the passive IKE SA down, to updown among others.
+func (d *daemon) withdraw(sa ikeSA) error {
+	events := make(chan vici.Event, 16)
+	d.vici.NotifyEvents(events)
+	defer d.vici.StopEvents(events)
+	if err := d.vici.Subscribe("child-updown"); err != nil {
+		return err
+	}
+	return d.tell(sa, "w", func() bool {
+		for timeout := time.After(time.Second); ; {
+			select {
+			case e := <-events:
+				ike, _ := e.Message.Get(sa.name).(*vici.Message)
+				if e.Message.Get("up") != "yes" && str(ike, "uniqueid") == sa.uid {
+					return true
+				}
+			case <-timeout:
+				return false
+			}
+		}
+	})
+}
+
+func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32, limit time.Duration) (ikeSA, error) {
+	for until := time.Now().Add(limit); ; time.Sleep(10 * time.Millisecond) {
 		sas, err := d.list(name)
 		if err != nil {
 			return ikeSA{}, err
