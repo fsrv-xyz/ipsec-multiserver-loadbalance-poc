@@ -184,7 +184,8 @@ func (s *store) drop(l *lineage) {
 	}
 }
 
-func (s *store) get(id ikeID) (raw [][]byte, children map[uint32]bool) {
+// get returns the record of the IKE SA, with the CHILD SAs of those inbound SPIs only, and which of them it holds.
+func (s *store) get(id ikeID, inbound map[uint32]bool) (raw [][]byte, children map[uint32]bool) {
 	s.Lock()
 	defer s.Unlock()
 	l := s.sas[id]
@@ -193,10 +194,13 @@ func (s *store) get(id ikeID) (raw [][]byte, children map[uint32]bool) {
 	}
 	children = map[uint32]bool{}
 	for _, m := range l.messages {
-		raw = append(raw, m.raw)
 		if m.typ == childAdd {
+			if !inbound[m.spi] {
+				continue
+			}
 			children[m.spi] = true
 		}
+		raw = append(raw, m.raw)
 	}
 	return raw, children
 }

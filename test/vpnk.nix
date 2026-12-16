@@ -50,6 +50,8 @@ in
         # The client expects the same identity whichever VPNK it reaches.
         local.psk = { auth = "psk"; id = "vpn.test"; };
         remote.psk = { auth = "psk"; id = name; };
+        # Exchanges of the VPNK's own, under way when it hands the SA over.
+        dpd_delay = "2s";
         children.${name} = { local_ts = [ "::/0" "0.0.0.0/0" ]; updown = "${updown}"; };
       }) clients;
       pools = lib.concatMapAttrs (name: client: {

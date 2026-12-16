@@ -71,12 +71,14 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   nonces, from which the keys follow, identities, addresses, virtual IPs, message IDs, each CHILD SA. `handover`
   (`handover/main.go`) takes them on 127.0.0.2 and keeps them per IKE SA, with those of the IKE SAs it rekeyed, as its
   CHILD SAs may stem from their keys. They stay on the VPNK until a move, and go to its target only.
-- **The move.** The source makes the IKE SA passive: charon no longer answers or sends for it, while its CHILD SAs keep
+- **The move.** The source waits while a CHILD SA is being set up or rekeyed, up to 10 s; one replaced in a rekey,
+  kept 5 s for what is still under way, stays behind. It makes the IKE SA passive: charon no longer answers or sends for it, while its CHILD SAs keep
   carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to the target's `handover` over TCP.
-  The target's charon recreates the SAs from the record, passive. `handover` sets their sequence numbers
-  (`XFRM_MSG_NEWAE`) and activates them: updown writes the client's routes, BIRD announces them, `spis` reports the
-  SPIs and the router sends the client's packets to the target. The source then takes its routes down, waits 2 s for
-  intern to follow, and deletes its passive copy, which sends the client nothing.
+  The target's charon recreates the SAs from the record, passive, and `handover` sets their sequence numbers
+  (`XFRM_MSG_NEWAE`). Only once the source commits does the target activate them: updown writes the client's routes,
+  BIRD announces them, `spis` reports the SPIs and the router sends the client's packets to the target. Without the
+  commit, the target deletes its copy and the source activates its own again. The source then takes its routes down,
+  waits 2 s for intern to follow, and deletes its passive copy, which sends the client nothing.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
   sends as replayed. The target counts on from 2^20 above the source, for what the source still encrypts until
   intern's route moves.
@@ -140,7 +142,9 @@ Rotate the fleet by draining each VPNK into the one serviced just before it: eve
 ## The test
 
 After each move, `connected` checks both tunnel addresses at the client, both routes at intern and a ping over IPv4.
-The pings that count losses go over IPv6.
+The pings that count losses go over IPv6. VPNKs and clients run DPD every 2 s, so that exchanges of both are under
+way while SAs are handed over. After every handover, the source holds no ESP SA, policy or table 100 route of the
+client.
 
 | Subtest | |
 |---|---|
@@ -148,8 +152,11 @@ The pings that count losses go over IPv6.
 | `tcp` | a TCP connection from client1 to intern |
 | `vpnk1-vpnk2`, `vpnk2-vpnk3`, `vpnk3-vpnk1` | client1 and client4 are handed over, their next connections steered to the target by `steer_clients`, while they and client2 ping every 10 ms. None of them lost a ping or changed its IKE or ESP SPIs. The source holds no SA of the movers, intern routes their addresses to the target, the router steers their SPIs there; client1's TCP connection carries on. client2 stays at vpnk1 |
 | `refused` | vpnk1 hands client1 over to a port nobody listens on: the move fails, client1 stays at vpnk1, active, with the same SAs and no ping lost |
+| `concurrent` | vpnk1 hands client1 and client4 over at once; then, over inside links slowed to 300 ms, vpnk2 hands client1 to vpnk1 while vpnk1 hands client4 to vpnk2. Each ends up active at exactly one VPNK; no client lost a ping or changed its SAs |
+| `load` | 20 Mbit/s of UDP into client1 and out of client4 while both go round the VPNKs: no datagram lost, no packet dropped as replayed or without SA or policy on the clients or VPNKs |
 | `roam` | client1 and client4, handed over to vpnk3, change to addresses `steer_clients` does not hold, client1 over IPv6, client4 over IPv4. They stay at vpnk3 through the service address, losing at most 50 pings each. vpnk3 then hands them over to vpnk2 at the new addresses, no ping lost, SAs unchanged |
 | `rekey` | client1 and client4 rekey their IKE SA at vpnk2, which then hands them over to vpnk3, where they rekey their CHILD SA. Each rekey loses at most 50 pings, the handover none; client1's TCP connection carries on |
+| `vpnk-rekey` | vpnk3 rekeys client1's and client4's CHILD SAs and hands them over to vpnk2 at once, the replaced ones staying behind; vpnk2 rekeys their IKE and CHILD SAs and hands them over to vpnk3. Each rekey loses at most 50 pings, the handovers none |
 | `nat` | vpnk1 hands client3 over to vpnk3, behind the IPv4 NAT, with ESP in UDP. client3 and client2, from the same address, lost no ping and keep their SAs; client2 stays at vpnk1 |
 | `nat-address` | the NAT changes its IPv4 address, which its clients do not notice. Afterwards vpnk1 and vpnk3 send to the new one; client2 and client3 lost at most 50 pings each. vpnk3 then hands client3 over to vpnk1, which sends to the new address too, no ping lost |
 | `spread` | the buckets are filled as above; every client connects again and lands where the hash of its sender address says: client1 at vpnk3, client4 at vpnk2, client2 and client3 together at vpnk1. The router forgets the SPIs of the SAs they left |
@@ -168,6 +175,17 @@ Measured in pings at 10 ms (KVM, 2026-12-16, three runs):
 | CHILD rekey | 1 to 4 | 2 or 3 |
 
 Behind the IPv4 NAT, client2 and client3 lost none in the handovers and 1 each when the NAT changed its address.
+With UDP at 20 and at 100 Mbit/s each way, into client1 and out of client4, none of 229178 datagrams was lost in six
+handovers, as many as without (one run).
+
+Ad hoc, outside the test (2026-12-16, one run each):
+
+- **50 handovers** of client1 between vpnk1 and vpnk2 while it rekeyed its CHILD SA every 3 s: each took 2.1 s,
+  client1 kept its IKE SA, vpnk2 and vpnk3 held nothing afterwards. 60 of 10580 pings were lost, all within 40 ms after
+  a rekey while client1 was at vpnk2; 20 rekeys at vpnk1 without handovers lost none. See the limit on rekeys below.
+- **Failures:** target's charon stopped; target's answers dropped after it took the transfer, so that the source gave
+  up after 30 s; source crashed right after the handover. Each time the client stayed active at exactly one VPNK, with
+  the same SAs and no ping lost; the target held nothing of a failed handover.
 client1 at vpnk2 lost 10 to 13 while `steer` restarted. After the router's crash, every client was back 11 to 21 s
 after the crash, the router's boot included, once `spis` had started over (2026-12-15).
 
@@ -203,7 +221,12 @@ deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs 
 - **`handover` knows the SAs it saw begin.** After its restart, an SA from before is handed over only once the
   client has connected again.
 - **The source's last packets must reach the client before the target's first.** One that arrives later is below the
-  client's replay window and dropped. The paths are equally long here.
+  client's replay window and dropped. Under TCP that fills the link, about 430 Mbit/s here, the source's queue is
+  long: six handovers raised the download's retransmits from 1700 to 2356, the connection carrying on.
+- **A commit without an answer** leaves the SA passive at the source: it cannot tell whether the target took it.
+- **A CHILD rekey loses 1 to 4 pings unless the SA is at the VPNK that unknown SPIs go to** (by `steer_clients` or the
+  bucket, vpnk1 while the buckets are empty): the client sends with the new SPI before `spis` has reported it.
+  Handovers put SAs elsewhere than that VPNK more often.
 - **The source waits a fixed 2 s** before it deletes its copy, for intern's route and the router's map to have moved
   to the target. Nothing confirms that they have.
 - **A source may allocate an inbound SPI again that a handed-over SA still uses** elsewhere: both VPNKs then report it,
@@ -217,7 +240,8 @@ deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs 
 - **The hash spreads addresses, not load.** With 16 buckets and few addresses, as in the test, the VPNKs get uneven
   shares.
 - **Not tested:** ESP in UDP over IPv6, i.e. a client behind an IPv6 NAT. steer reads it with the code it reads IPv4
-  with, after a fixed-size header. A handover while an IKE exchange is under way.
+  with, after a fixed-size header. Clients other than strongSwan's: one that notices nothing should not care, but none
+  was tried.
 - **After an address change, strongSwan's client sends new connections outside the tunnel.** charon's route in table
   220 no longer names the tunnel address as its source, so they leave from the new underlay address. Sockets bound to
   the tunnel address, like the TCP connection, are not affected.

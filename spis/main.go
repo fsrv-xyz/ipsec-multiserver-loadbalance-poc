@@ -87,30 +87,27 @@ func spis(session *vici.Session, held map[string]string) (map[string]string, err
 				continue
 			}
 			id, _ := ike.Get("uniqueid").(string)
-			// Passive, an SA is being handed over: the source reports it until it is gone, the target not before it
-			// is active.
-			if ike.Get("state") == "PASSIVE" && held[key(ike.Get("initiator-spi"))] != id {
-				continue
+			// Passive, an SA is being handed over: the source keeps what it reported until the SA is gone, but
+			// reports nothing new, which would take it from the target; the target reports nothing before it is active.
+			passive := ike.Get("state") == "PASSIVE"
+			add := func(spi any) {
+				if k := key(spi); k != "" && (!passive || held[k] == id) {
+					keys[k] = id
+				}
 			}
-			add(keys, ike.Get("initiator-spi"), id)
+			add(ike.Get("initiator-spi"))
 			children, _ := ike.Get("child-sas").(*vici.Message)
 			if children == nil {
 				continue
 			}
 			for _, child := range children.Keys() {
 				if sa, ok := children.Get(child).(*vici.Message); ok {
-					add(keys, sa.Get("spi-in"), id)
+					add(sa.Get("spi-in"))
 				}
 			}
 		}
 	}
 	return keys, nil
-}
-
-func add(keys map[string]string, spi any, id string) {
-	if k := key(spi); k != "" {
-		keys[k] = id
-	}
 }
 
 func key(spi any) string {

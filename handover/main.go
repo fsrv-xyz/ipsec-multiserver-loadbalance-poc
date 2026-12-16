@@ -7,10 +7,10 @@
 //	handover move <ike> <target's handover, host:port>
 //
 // The source makes the IKE SA passive, so that its charon answers the client no more, and passes the messages and the
-// CHILD SAs' sequence numbers to the target. The target's charon recreates the SAs from the messages, passive. Its
-// handover sets their sequence numbers and activates them: updown and spis there take the client's routes and SPIs.
-// The source then takes its routes down, waits for the routers to follow, and deletes its passive copy, which sends
-// the client nothing.
+// CHILD SAs' sequence numbers to the target. The target's charon recreates the SAs from the messages, passive, and its
+// handover sets their sequence numbers. Once the source commits, the target activates them: updown and spis there take
+// the client's routes and SPIs. The source then takes its routes down, waits for the routers to follow, and deletes
+// its passive copy, which sends the client nothing.
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -39,6 +40,10 @@ const (
 	seqMargin = 1 << 20
 	// How long the source keeps its passive copy after taking the routes down, for intern to follow.
 	linger = 2 * time.Second
+	// For a whole transfer between two handovers.
+	deadline = 30 * time.Second
+	// How long a move waits for a CHILD SA being rekeyed.
+	settle = 10 * time.Second
 )
 
 type request struct {
@@ -78,22 +83,22 @@ func move(ike, to string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := exchange(conn, request{ike, to}); err != nil {
+	defer conn.Close()
+	if err := json.NewEncoder(conn).Encode(request{ike, to}); err != nil {
+		log.Fatal(err)
+	}
+	if err := answer(json.NewDecoder(conn)); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func exchange(conn net.Conn, in any) error {
-	defer conn.Close()
-	if err := json.NewEncoder(conn).Encode(in); err != nil {
+func answer(dec *json.Decoder) error {
+	var r reply
+	if err := dec.Decode(&r); err != nil {
 		return err
 	}
-	var out reply
-	if err := json.NewDecoder(conn).Decode(&out); err != nil {
-		return err
-	}
-	if out.Error != "" {
-		return fmt.Errorf("%s", out.Error)
+	if r.Error != "" {
+		return errors.New(r.Error)
 	}
 	return nil
 }
@@ -102,9 +107,9 @@ type daemon struct {
 	store  store
 	ha     *net.UDPConn
 	charon *net.UDPAddr
-	// One move or import at a time: charon reads one command per opening of its FIFO.
+	// Held while charon is told something, never across a call to another handover: charon reads one command per
+	// opening of its FIFO.
 	sync.Mutex
-	// Opened per move or import, as charon starts after handover.
 	vici *vici.Session
 }
 
@@ -132,11 +137,18 @@ func serve(ha, charon, listen string) {
 	}
 
 	go d.record()
-	go accept(peers, func(t *transfer) error { return d.take(*t) })
-	accept(operator, func(r *request) error { return d.give(r.IKE, r.To) })
+	go accept(peers, deadline, d.take)
+	accept(operator, 0, func(dec *json.Decoder, _ *json.Encoder) error {
+		var r request
+		if err := dec.Decode(&r); err != nil {
+			return err
+		}
+		return d.give(r.IKE, r.To)
+	})
 }
 
-func accept[T any](l net.Listener, handle func(*T) error) {
+// accept ends each connection with the reply to what its handler returns.
+func accept(l net.Listener, limit time.Duration, handle func(*json.Decoder, *json.Encoder) error) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -144,17 +156,16 @@ func accept[T any](l net.Listener, handle func(*T) error) {
 		}
 		go func() {
 			defer conn.Close()
-			var in T
+			if limit > 0 {
+				conn.SetDeadline(time.Now().Add(limit))
+			}
+			enc := json.NewEncoder(conn)
 			out := reply{}
-			if err := json.NewDecoder(conn).Decode(&in); err != nil {
+			if err := handle(json.NewDecoder(conn), enc); err != nil {
 				out.Error = err.Error()
-			} else if err := handle(&in); err != nil {
-				out.Error = err.Error()
+				log.Print(err)
 			}
-			if out.Error != "" {
-				log.Print(out.Error)
-			}
-			json.NewEncoder(conn).Encode(out)
+			enc.Encode(out)
 		}()
 	}
 }
@@ -178,91 +189,193 @@ func (d *daemon) record() {
 	}
 }
 
-// give hands the IKE SA of that name over to the handover at to.
-func (d *daemon) give(name, to string) error {
-	if err := d.lock(); err != nil {
+// locked runs f with charon to itself.
+func (d *daemon) locked(f func() error) error {
+	d.Lock()
+	defer d.Unlock()
+	var err error
+	if d.vici, err = vici.NewSession(); err != nil {
 		return err
 	}
-	defer d.unlock()
-	sas, err := d.list(name)
+	defer d.vici.Close()
+	return f()
+}
+
+var errBusy = errors.New("a CHILD SA is being rekeyed")
+
+// give hands the IKE SA of that name over to the handover at to.
+func (d *daemon) give(name, to string) error {
+	var sa ikeSA
+	var t transfer
+	var err error
+	for start := time.Now(); ; time.Sleep(500 * time.Millisecond) {
+		err = d.locked(func() (err error) {
+			sa, t, err = d.export(name)
+			return err
+		})
+		if !errors.Is(err, errBusy) || time.Since(start) > settle {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
-	if len(sas) != 1 {
-		return fmt.Errorf("%d IKE SAs named %s", len(sas), name)
+
+	sent, err := hand(to, t)
+	if err != nil && sent {
+		return fmt.Errorf("%w; no word whether %s took %s, left passive here", err, to, name)
 	}
-	sa := sas[0]
-	if err := d.await(sa, "p", "PASSIVE"); err != nil {
-		return fmt.Errorf("%w; %s stays here: %v", err, name, command("a"+sa.uid))
-	}
-	if err := send(sa, to, &d.store); err != nil {
-		return fmt.Errorf("%w; %s stays here: %v", err, name, d.await(sa, "a", "ESTABLISHED"))
+	if err != nil {
+		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.activate(sa) }))
 	}
 
-	if err := command("w" + sa.uid); err != nil {
+	if err := d.locked(func() error { return command("w" + sa.uid) }); err != nil {
 		return err
 	}
 	time.Sleep(linger)
 	d.store.remove(sa.id)
-	return d.terminate(sa.uid)
+	return d.locked(func() error { return d.terminate(sa.uid) })
 }
 
-// send passes a passive IKE SA, whose record no longer changes, to the handover at to.
-func send(sa ikeSA, to string, s *store) error {
-	messages, children := s.get(sa.id)
+// export makes the IKE SA of that name passive and takes what the target needs of it.
+func (d *daemon) export(name string) (ikeSA, transfer, error) {
+	sas, err := d.list(name)
+	if err != nil {
+		return ikeSA{}, transfer{}, err
+	}
+	if len(sas) != 1 || sas[0].state != "ESTABLISHED" {
+		return ikeSA{}, transfer{}, fmt.Errorf("%d IKE SAs named %s, not one established", len(sas), name)
+	}
+	if sas[0].busy {
+		return ikeSA{}, transfer{}, errBusy
+	}
+	sa := sas[0]
+	if err := d.await(sa, "p", "PASSIVE"); err != nil {
+		return sa, transfer{}, fmt.Errorf("%w; %s stays here: %v", err, name, command("a"+sa.uid))
+	}
+	// Passive, its record no longer changes; one of its CHILD SAs may have been rekeyed just before.
+	t, err := d.snapshot(sa)
+	if err != nil {
+		if err := d.activate(sa); err != nil {
+			return sa, t, fmt.Errorf("%s left passive: %w", name, err)
+		}
+	}
+	return sa, t, err
+}
+
+func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
+	sa, err := d.wait(sa.name, sa.id, "PASSIVE", nil)
+	if err != nil {
+		return transfer{}, err
+	}
+	if sa.busy {
+		return transfer{}, errBusy
+	}
+	messages, children := d.store.get(sa.id, spis(sa.in))
 	for _, spi := range sa.in {
 		if !children[spi] {
-			return fmt.Errorf("no record of CHILD SA %08x of %s, made before handover started", spi, sa.name)
+			return transfer{}, fmt.Errorf("no record of CHILD SA %08x of %s, made before handover started", spi, sa.name)
 		}
 	}
 	replay, err := replays(spis(sa.in, sa.out))
 	if err != nil {
-		return err
+		return transfer{}, err
 	}
 	for _, spi := range sa.out {
 		r := replay[spi]
 		r.OSeq += seqMargin
 		replay[spi] = r
 	}
+	return transfer{Name: sa.name, IKE: sa.id, Inbound: sa.in, Messages: messages, Replay: replay}, nil
+}
+
+func (d *daemon) activate(sa ikeSA) error {
+	return d.await(sa, "a", "ESTABLISHED")
+}
+
+// hand passes the transfer to the handover at to and, once that is ready, commits: until then the source may take the
+// SA back. sent tells whether the commit went out.
+func hand(to string, t transfer) (sent bool, err error) {
 	conn, err := net.DialTimeout("tcp", to, 5*time.Second)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(deadline))
+	enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
+	if err := enc.Encode(t); err != nil {
+		return false, err
+	}
+	if err := answer(dec); err != nil {
+		return false, err
+	}
+	if err := enc.Encode(true); err != nil {
+		return false, err
+	}
+	var r reply
+	if err := dec.Decode(&r); err != nil {
+		return true, err
+	}
+	if r.Error != "" {
+		// The target has deleted its copy before it said so.
+		return false, errors.New(r.Error)
+	}
+	return true, nil
+}
+
+// take recreates an IKE SA another VPNK hands over, passive, and activates it once the source commits.
+func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
+	var t transfer
+	if err := dec.Decode(&t); err != nil {
+		return err
+	}
+	var sa ikeSA
+	err := d.locked(func() (err error) {
+		sa, err = d.recreate(t)
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	conn.SetDeadline(time.Now().Add(30 * time.Second))
-	return exchange(conn, transfer{Name: sa.name, IKE: sa.id, Inbound: sa.in, Messages: messages, Replay: replay})
+	var commit bool
+	if err = enc.Encode(reply{}); err == nil {
+		err = dec.Decode(&commit)
+	}
+	return d.locked(func() error {
+		if err == nil {
+			err = d.activate(sa)
+		}
+		if err != nil {
+			d.discard(t.Name, t.IKE)
+		}
+		return err
+	})
 }
 
-// take recreates an IKE SA another VPNK hands over and activates it.
-func (d *daemon) take(t transfer) error {
-	if err := d.lock(); err != nil {
-		return err
-	}
-	defer d.unlock()
+func (d *daemon) recreate(t transfer) (ikeSA, error) {
 	var messages []message
 	for _, raw := range t.Messages {
 		m, err := parse(raw)
 		if err != nil {
-			return err
+			return ikeSA{}, err
 		}
 		messages = append(messages, m)
 	}
 	for _, m := range messages {
 		d.store.add(m)
 		if _, err := d.ha.WriteToUDP(m.raw, d.charon); err != nil {
-			return err
+			d.discard(t.Name, t.IKE)
+			return ikeSA{}, err
 		}
 	}
 	sa, err := d.wait(t.Name, t.IKE, "PASSIVE", t.Inbound)
 	if err == nil {
 		err = setReplays(t.Replay)
 	}
-	if err == nil {
-		err = d.await(sa, "a", "ESTABLISHED")
-	}
 	if err != nil {
 		d.discard(t.Name, t.IKE)
 	}
-	return err
+	return sa, err
 }
 
 // discard deletes what charon made of a transfer that failed, in whatever state, without a word to the client.
@@ -279,23 +392,12 @@ func (d *daemon) discard(name string, id ikeID) {
 	}
 }
 
-func (d *daemon) lock() (err error) {
-	d.Lock()
-	if d.vici, err = vici.NewSession(); err != nil {
-		d.Unlock()
-	}
-	return err
-}
-
-func (d *daemon) unlock() {
-	d.vici.Close()
-	d.Unlock()
-}
-
 type ikeSA struct {
 	name, uid, state string
 	id               ikeID
 	in, out          []uint32
+	// A CHILD SA being set up, rekeyed or deleted.
+	busy bool
 }
 
 // await sends charon the command for the IKE SA and waits for the state it leads to.
@@ -308,7 +410,7 @@ func (d *daemon) await(sa ikeSA, op, state string) error {
 }
 
 func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32) (ikeSA, error) {
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		sas, err := d.list(name)
 		if err != nil {
 			return ikeSA{}, err
@@ -319,7 +421,7 @@ func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32) (ik
 				return sa, nil
 			}
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(until) {
 			return ikeSA{}, fmt.Errorf("IKE SA %x not %s", id, state)
 		}
 	}
@@ -370,6 +472,16 @@ func (d *daemon) list(name string) ([]ikeSA, error) {
 			children, _ := ike.Get("child-sas").(*vici.Message)
 			for _, child := range children.Keys() {
 				c, _ := children.Get(child).(*vici.Message)
+				switch str(c, "state") {
+				case "INSTALLED":
+				// Replaced in a rekey, kept 5 s for what is still under way (charon.delete_rekeyed_delay): the target
+				// does without.
+				case "DELETED":
+					continue
+				default:
+					sa.busy = true
+					continue
+				}
 				in, err1 := strconv.ParseUint(str(c, "spi-in"), 16, 32)
 				out, err2 := strconv.ParseUint(str(c, "spi-out"), 16, 32)
 				if err1 != nil || err2 != nil {
