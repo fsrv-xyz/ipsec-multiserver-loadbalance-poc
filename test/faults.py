@@ -286,6 +286,10 @@ with subtest("source-crash"):
     ping(client4, 1500)
     time.sleep(1)
     begin(vpnk3, client4, vpnk1)
+    # Once vpnk3 has taken its routes down after the commit, and the router sends client4's packets to vpnk1: intern
+    # prefers vpnk1 as soon as it announces client4.
+    vpnk3.wait_until_fails(f"ip route show table 100 | grep -F '{vip4[client4]} '")
+    router.wait_until_succeeds(steered(vpnk1, client4))
     intern.wait_until_succeeds(routed(vpnk1, client4))
     vpnk3.crash()
     unchanged(before)
