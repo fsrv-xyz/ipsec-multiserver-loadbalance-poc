@@ -82,6 +82,17 @@
  				default:
  					break;
  			}
+--- a/src/libcharon/plugins/ha/ha_dispatcher.c
++++ b/src/libcharon/plugins/ha/ha_dispatcher.c
+@@ -537,6 +537,8 @@
+ 							adopt_children_job_create(ike_sa->get_id(ike_sa)));
+ 		}
+ #endif /* USE_IKEV1 */
++		/* else CHILD_SAs synced before the peer moved send to where it was until the IKE_SA is activated */
++		ike_sa->update_hosts(ike_sa, NULL, NULL, UPDATE_HOSTS_FORCE_CHILDREN);
+ 		this->cache->cache(this->cache, ike_sa, message);
+ 		charon->ike_sa_manager->checkin(charon->ike_sa_manager, ike_sa);
+ 	}
 --- a/src/libcharon/plugins/ha/ha_ike.c
 +++ b/src/libcharon/plugins/ha/ha_ike.c
 @@ -261,12 +261,21 @@

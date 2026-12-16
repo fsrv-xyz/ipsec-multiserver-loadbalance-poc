@@ -265,25 +265,31 @@ with subtest("reorder"):
     assert result["lost_packets"] == 0, "datagrams lost"
     move(vpnk2, vpnk1, client1)
 
+def slow(vpnk, port, delay):
+    vpnk.succeed(
+        f"tc qdisc add dev inside root handle 1: prio && tc qdisc add dev inside parent 1:3 handle 30: netem delay {delay}"
+        + "".join(
+            f" && tc filter add dev inside parent 1: protocol {protocol} u32 match {family} {way} {port} 0xffff flowid 1:3"
+            for protocol, family in (("ipv6", "ip6"), ("ip", "ip"))
+            for way in ("sport", "dport")
+        )
+    )
+
+def unslow(vpnk, wait):
+    vpnk.succeed("tc qdisc change dev inside parent 1:3 handle 30: netem delay 0ms")
+    time.sleep(wait)
+    vpnk.succeed("tc qdisc del dev inside root")
+
 with subtest("slow-bgp"):
     # vpnk1's BGP messages take 3 s to intern, which prefers vpnk1 until it withdraws: vpnk1 keeps sending client1's
     # traffic on to vpnk2 until none has come for 2 s.
-    vpnk1.succeed(
-        "tc qdisc add dev inside root handle 1: prio && tc qdisc add dev inside parent 1:3 handle 30: netem delay 3s"
-        + "".join(
-            f" && tc filter add dev inside parent 1: protocol {protocol} u32 match {family} {port} 179 0xffff flowid 1:3"
-            for protocol, family in (("ipv6", "ip6"), ("ip", "ip"))
-            for port in ("sport", "dport")
-        )
-    )
+    slow(vpnk1, 179, "3s")
     before = {client1: client1.succeed(spi)}
     ping(client1, 1500)
     time.sleep(1)
     move(vpnk1, vpnk2, client1)
     unchanged(before)
-    vpnk1.succeed("tc qdisc change dev inside parent 1:3 handle 30: netem delay 0ms")
-    time.sleep(4)
-    vpnk1.succeed("tc qdisc del dev inside root")
+    unslow(vpnk1, 4)
     move(vpnk2, vpnk1, client1)
 
 def moved(old, new, movers, others=()):
@@ -298,7 +304,7 @@ def moved(old, new, movers, others=()):
 with subtest("roam"):
     # client1 and client4, at vpnk3, change to addresses steer's maps do not hold. steer knows their SAs by the SPIs
     # vpnk3 reported: the MOBIKE updates to the service address reach vpnk3. vpnk3 then hands them over to vpnk2 at
-    # their new addresses.
+    # their new addresses, its commits taking 300 ms: what it sends on to vpnk2 meanwhile, vpnk2 sends there too.
     for client in (client1, client4):
         move(vpnk1, vpnk3, client)
         ping(client, 300)
@@ -311,7 +317,9 @@ with subtest("roam"):
         vpnk3.succeed(holds(client))
         vpnk1.fail(holds(client))
         assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+    slow(vpnk3, 4712, "300ms")
     moved(vpnk3, vpnk2, (client1, client4))
+    unslow(vpnk3, 1)
     carries_on()
 
 def rekey(sa, field):
