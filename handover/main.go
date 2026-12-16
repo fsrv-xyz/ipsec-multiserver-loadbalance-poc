@@ -8,9 +8,10 @@
 //
 // The source makes the IKE SA passive, so that its charon answers the client no more, and passes the messages and the
 // CHILD SAs' sequence numbers to the target. The target's charon recreates the SAs from the messages, passive, and its
-// handover sets their sequence numbers. Once the source commits, the target activates them: updown and spis there take
-// the client's routes and SPIs. The source then takes its routes down, waits for the routers to follow, and deletes
-// its passive copy, which sends the client nothing.
+// handover sets their sequence numbers. The source then sends what it gets for the client on to the target instead of
+// encrypting it and commits, upon which the target activates the SAs: updown and spis there take the client's routes
+// and SPIs. The source takes its routes down, waits for the routers to follow, and deletes its passive copy, which
+// sends the client nothing.
 package main
 
 import (
@@ -127,6 +128,9 @@ func serve(ha, charon, listen string) {
 	if d.ha, err = net.ListenUDP("udp", local); err != nil {
 		log.Fatal(err)
 	}
+	if err := detourRules(); err != nil {
+		log.Fatal(err)
+	}
 	peers, err := net.Listen("tcp", listen)
 	if err != nil {
 		log.Fatal(err)
@@ -222,11 +226,23 @@ func (d *daemon) give(name, to string) error {
 		return err
 	}
 
-	sent, err := hand(to, t)
+	host, _, err := net.SplitHostPort(to)
+	target := net.ParseIP(host)
+	if err != nil || target == nil {
+		return fmt.Errorf("%q is no IP address and port", to)
+	}
+	var det *detour
+	sent, err := hand(to, t, func() (err error) {
+		det, err = reroute(sa.vips, target)
+		return err
+	})
 	if err != nil && sent {
-		return fmt.Errorf("%w; no word whether %s took %s, left passive here", err, to, name)
+		return fmt.Errorf("%w; no word whether %s took %s, left passive here, sent on there", err, to, name)
 	}
 	if err != nil {
+		if det != nil {
+			det.undo()
+		}
 		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.activate(sa) }))
 	}
 
@@ -235,6 +251,7 @@ func (d *daemon) give(name, to string) error {
 	}
 	time.Sleep(linger)
 	d.store.remove(sa.id)
+	defer det.clear()
 	return d.locked(func() error { return d.terminate(sa.uid) })
 }
 
@@ -295,9 +312,9 @@ func (d *daemon) activate(sa ikeSA) error {
 	return d.await(sa, "a", "ESTABLISHED")
 }
 
-// hand passes the transfer to the handover at to and, once that is ready, commits: until then the source may take the
-// SA back. sent tells whether the commit went out.
-func hand(to string, t transfer) (sent bool, err error) {
+// hand passes the transfer to the handover at to and, once that is ready and before has done, commits: until then the
+// source may take the SA back. sent tells whether the commit went out.
+func hand(to string, t transfer, before func() error) (sent bool, err error) {
 	conn, err := net.DialTimeout("tcp", to, 5*time.Second)
 	if err != nil {
 		return false, err
@@ -309,6 +326,9 @@ func hand(to string, t transfer) (sent bool, err error) {
 		return false, err
 	}
 	if err := answer(dec); err != nil {
+		return false, err
+	}
+	if err := before(); err != nil {
 		return false, err
 	}
 	if err := enc.Encode(true); err != nil {
@@ -398,6 +418,7 @@ type ikeSA struct {
 	name, uid, state string
 	id               ikeID
 	in, out          []uint32
+	vips             []net.IP
 	// A CHILD SA being set up, rekeyed or deleted.
 	busy bool
 }
@@ -511,6 +532,10 @@ func (d *daemon) list(name string) ([]ikeSA, error) {
 				return nil, fmt.Errorf("IKE SA %s without SPIs", sa.uid)
 			}
 			copy(sa.id[:], spi)
+			vips, _ := ike.Get("remote-vips").([]string)
+			for _, vip := range vips {
+				sa.vips = append(sa.vips, net.ParseIP(vip))
+			}
 			children, _ := ike.Get("child-sas").(*vici.Message)
 			for _, child := range children.Keys() {
 				c, _ := children.Get(child).(*vici.Message)
