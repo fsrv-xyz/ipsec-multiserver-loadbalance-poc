@@ -265,6 +265,27 @@ with subtest("reorder"):
     assert result["lost_packets"] == 0, "datagrams lost"
     move(vpnk2, vpnk1, client1)
 
+with subtest("slow-bgp"):
+    # vpnk1's BGP messages take 3 s to intern, which prefers vpnk1 until it withdraws: vpnk1 keeps sending client1's
+    # traffic on to vpnk2 until none has come for 2 s.
+    vpnk1.succeed(
+        "tc qdisc add dev inside root handle 1: prio && tc qdisc add dev inside parent 1:3 handle 30: netem delay 3s"
+        + "".join(
+            f" && tc filter add dev inside parent 1: protocol {protocol} u32 match {family} {port} 179 0xffff flowid 1:3"
+            for protocol, family in (("ipv6", "ip6"), ("ip", "ip"))
+            for port in ("sport", "dport")
+        )
+    )
+    before = {client1: client1.succeed(spi)}
+    ping(client1, 1500)
+    time.sleep(1)
+    move(vpnk1, vpnk2, client1)
+    unchanged(before)
+    vpnk1.succeed("tc qdisc change dev inside parent 1:3 handle 30: netem delay 0ms")
+    time.sleep(4)
+    vpnk1.succeed("tc qdisc del dev inside root")
+    move(vpnk2, vpnk1, client1)
+
 def moved(old, new, movers, others=()):
     before = {client: client.succeed(spi) for client in (*movers, *others)}
     for client in before:
