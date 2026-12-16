@@ -15,7 +15,7 @@
         };
       });
 
-      nixosModules.default.imports = [ ./steer/module.nix ./spis/module.nix ];
+      nixosModules.default.imports = [ ./steer/module.nix ./spis/module.nix ./handover/module.nix ];
 
       checks.x86_64-linux.move = nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest {
         imports = [ ./test ];

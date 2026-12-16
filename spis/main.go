@@ -3,10 +3,11 @@
 // one line per SPI that came or went:
 //
 //	update <key> <mark>
-//	delete <key>
+//	delete <key> <mark>
 //
 // <key> is the SPI as the router finds it in a packet, the initiator's IKE SPI or the inbound ESP SPI, its bytes in
-// wire order padded to eight, in hex. <mark> is this VPNK's mark as the router's map stores it, in hex.
+// wire order padded to eight, in hex. <mark> is this VPNK's mark as the router's map stores it, in hex. The router
+// deletes a key only while it still holds this mark: after a handover, the target has reported the same SPIs.
 package main
 
 import (
@@ -50,20 +51,21 @@ func main() {
 	}()
 	value := hex.EncodeToString(binary.NativeEndian.AppendUint32(nil, uint32(*mark)))
 
-	held := map[string]bool{}
+	// By the IKE SA's unique ID: an SA handed over and back returns with the same SPIs, under a new ID.
+	held := map[string]string{}
 	for {
-		now, err := spis(session)
+		now, err := spis(session, held)
 		if err != nil {
 			log.Fatal(err)
 		}
-		for key := range now {
-			if !held[key] {
+		for key, id := range now {
+			if held[key] != id {
 				send(conn, "update %s %s\n", key, value)
 			}
 		}
 		for key := range held {
-			if !now[key] {
-				send(conn, "delete %s\n", key)
+			if _, ok := now[key]; !ok {
+				send(conn, "delete %s %s\n", key, value)
 			}
 		}
 		held = now
@@ -73,8 +75,8 @@ func main() {
 	}
 }
 
-func spis(session *vici.Session) (map[string]bool, error) {
-	keys := map[string]bool{}
+func spis(session *vici.Session, held map[string]string) (map[string]string, error) {
+	keys := map[string]string{}
 	for msg, err := range session.CallStreaming(context.Background(), "list-sas", "list-sa", nil) {
 		if err != nil {
 			return nil, err
@@ -84,14 +86,20 @@ func spis(session *vici.Session) (map[string]bool, error) {
 			if !ok {
 				continue
 			}
-			add(keys, ike.Get("initiator-spi"))
+			id, _ := ike.Get("uniqueid").(string)
+			// Passive, an SA is being handed over: the source reports it until it is gone, the target not before it
+			// is active.
+			if ike.Get("state") == "PASSIVE" && held[key(ike.Get("initiator-spi"))] != id {
+				continue
+			}
+			add(keys, ike.Get("initiator-spi"), id)
 			children, _ := ike.Get("child-sas").(*vici.Message)
 			if children == nil {
 				continue
 			}
 			for _, child := range children.Keys() {
 				if sa, ok := children.Get(child).(*vici.Message); ok {
-					add(keys, sa.Get("spi-in"))
+					add(keys, sa.Get("spi-in"), id)
 				}
 			}
 		}
@@ -99,10 +107,17 @@ func spis(session *vici.Session) (map[string]bool, error) {
 	return keys, nil
 }
 
-func add(keys map[string]bool, spi any) {
-	if s, ok := spi.(string); ok && len(s) <= 16 {
-		keys[s+strings.Repeat("0", 16-len(s))] = true
+func add(keys map[string]string, spi any, id string) {
+	if k := key(spi); k != "" {
+		keys[k] = id
 	}
+}
+
+func key(spi any) string {
+	if s, ok := spi.(string); ok && len(s) <= 16 {
+		return s + strings.Repeat("0", 16-len(s))
+	}
+	return ""
 }
 
 func send(conn net.Conn, format string, args ...any) {

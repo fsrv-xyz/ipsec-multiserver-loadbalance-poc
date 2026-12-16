@@ -61,6 +61,21 @@ in
   };
 
   services.spis = { router = "[2001:db8:2::1]:4711"; mark = 100 + n; };
+  services.handover = { enable = true; listen = "[2001:db8:3::1${toString n}]:4712"; };
+  # Only the other VPNKs: a client reaches the inside addresses through its tunnel too.
+  networking.nftables = {
+    enable = true;
+    tables.handover = {
+      family = "inet";
+      content = ''
+        chain input {
+          type filter hook input priority filter;
+          tcp dport 4712 ip6 saddr != 2001:db8:3::/64 drop
+          tcp dport 4712 meta nfproto ipv4 drop
+        }
+      '';
+    };
+  };
 
   services.bird = {
     enable = true;

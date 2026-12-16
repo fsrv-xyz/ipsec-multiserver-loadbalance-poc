@@ -9,7 +9,7 @@ clients_map = "/sys/fs/bpf/steer_clients"
 sas_map = "/sys/fs/bpf/steer_sas"
 buckets_map = "/sys/fs/bpf/steer_buckets"
 sas = "swanctl --list-sas --raw"
-spi = f"{sas} | grep -o 'spi-in=[0-9a-f]*'"
+spi = f"{sas} | grep -o -e 'initiator-spi=[0-9a-f]*' -e 'spi-in=[0-9a-f]*'"
 tcp = "ss -Htn state established '( sport = :5000 )' | awk '{print $4}'"
 
 # steer's maps hold IPv4 addresses as IPv4-mapped IPv6 ones.
@@ -50,14 +50,22 @@ def routed(vpnk, client):
 
 def connected(vpnk, client):
     vpnk.wait_until_succeeds(holds(client))
-    # The VPNK's own range of inbound ESP SPIs, 0xn0000000 to 0xnfffffff.
-    vpnk.succeed(f"{sas} | grep -F '{vip[client]}' | grep -q 'spi-in={vpnk.name[-1]}'")
     client.wait_until_succeeds(
         f"test $({sas} | grep -c state=ESTABLISHED) = 1"
         f" && {sas} | grep -F 'local-vips=[' | grep -F '{vip[client]}' | grep -qF '{vip4[client]}'"
     )
     intern.wait_until_succeeds(routed(vpnk, client))
     client.succeed(f"ping -c 1 -W 2 -I {vip4[client]} 10.0.3.1")
+
+def connects(vpnk, client):
+    connected(vpnk, client)
+    # A new SA takes the VPNK's own range of inbound ESP SPIs, 0xn0000000 to 0xnfffffff.
+    vpnk.succeed(f"{sas} | grep -F '{vip[client]}' | grep -q 'spi-in={vpnk.name[-1]}'")
+
+def steered(vpnk, client):
+    outbound = client.succeed(f"{sas} | grep -o 'spi-out=[0-9a-f]*'").strip().removeprefix("spi-out=")
+    mark = 100 + int(vpnk.name[-1])
+    return f"""bpftool -j map lookup pinned {sas_map} key hex {key_of_spi(outbound)} | grep -qF '"value":["0x{mark:x}",'"""
 
 def ping(client, count):
     # A count rather than a kill, so that ping waits for the replies still under way. -I: after an address change,
@@ -73,8 +81,7 @@ def lost(client):
     return sent - answered
 
 def move(old, new, client):
-    router.succeed(steer(client, new))
-    old.succeed(f"swanctl --terminate --ike {client.name} --force")
+    old.succeed(f"handover move {client.name} '[2001:db8:3::1{new.name[-1]}]:4712'")
     connected(new, client)
     old.fail(holds(client))
 
@@ -105,7 +112,9 @@ with subtest("connect"):
     for client in clients:
         client.wait_until_succeeds(f"ping -c 1 -W 1 {service[outer[client]]}")
         client.succeed("swanctl --initiate --child vpn")
-        connected(vpnk1, client)
+        connects(vpnk1, client)
+    # Through its tunnel a client reaches the VPNKs' inside addresses, but not handover there.
+    client1.fail("socat -u /dev/null 'TCP6:[2001:db8:3::11]:4712,connect-timeout=2'")
 
 with subtest("tcp"):
     intern.execute("socat -u TCP6-LISTEN:5000 CREATE:/tmp/rx >/dev/null 2>&1 &")
@@ -116,27 +125,55 @@ with subtest("tcp"):
     intern.wait_until_succeeds(f"{tcp} | grep -qF '[{vip[client1]}]'")
     connection = intern.succeed(tcp)
 
+def unchanged(before):
+    for client, ids in before.items():
+        assert lost(client) == 0, f"{client.name} lost pings"
+        assert client.succeed(spi) == ids, f"{client.name}'s SA changed"
+
 for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
     with subtest(f"{old.name}-{new.name}"):
-        # client1 over IPv6, client4 over IPv4; client2 at vpnk1 notices nothing.
-        new.wait_for_unit("strongswan-swanctl.service")
-        untouched = client2.succeed(spi)
-        for client in (client1, client2, client4):
-            ping(client, 800)
+        # client1 over IPv6 and client4 over IPv4 keep their SAs; client2 at vpnk1 notices nothing. Their next
+        # connections go to new as well, by steer_clients, which steer looks up after the SPIs: their packets keep
+        # reaching old until new has their SAs.
+        new.wait_for_unit("handover.service")
+        before = {client: client.succeed(spi) for client in (client1, client2, client4)}
+        for client in before:
+            ping(client, 1000)
         time.sleep(1)
         for client in (client1, client4):
+            router.succeed(steer(client, new))
             move(old, new, client)
+        unchanged(before)
+        # old's spis deleted their SPIs after new's had reported them.
         for client in (client1, client4):
-            assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
-        assert lost(client2) == 0, "client2 lost pings"
-        assert client2.succeed(spi) == untouched, "client2's SA changed"
+            router.succeed(steered(new, client))
         vpnk1.succeed(holds(client2))
         intern.succeed(routed(vpnk1, client2))
         carries_on()
 
+with subtest("refused"):
+    # No handover listens there: client1 stays at vpnk1, active, and notices nothing.
+    before = {client1: client1.succeed(spi)}
+    ping(client1, 500)
+    time.sleep(1)
+    vpnk1.fail("handover move client1 '[2001:db8:3::12]:4799'")
+    connected(vpnk1, client1)
+    vpnk1.succeed(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
+    unchanged(before)
+
+def moved(old, new, movers, others=()):
+    before = {client: client.succeed(spi) for client in (*movers, *others)}
+    for client in before:
+        ping(client, 600)
+    time.sleep(1)
+    for client in movers:
+        move(old, new, client)
+    unchanged(before)
+
 with subtest("roam"):
-    # client1 and client4 are at vpnk3 by their addresses in steer's map, then change to ones the map does not hold.
-    # steer knows their SAs by the SPIs vpnk3 reported: the MOBIKE updates to the service address reach vpnk3.
+    # client1 and client4, at vpnk3, change to addresses steer's maps do not hold. steer knows their SAs by the SPIs
+    # vpnk3 reported: the MOBIKE updates to the service address reach vpnk3. vpnk3 then hands them over to vpnk2 at
+    # their new addresses.
     for client in (client1, client4):
         move(vpnk1, vpnk3, client)
         ping(client, 300)
@@ -149,40 +186,35 @@ with subtest("roam"):
         vpnk3.succeed(holds(client))
         vpnk1.fail(holds(client))
         assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+    moved(vpnk3, vpnk2, (client1, client4))
     carries_on()
 
-with subtest("rekey"):
-    # New SPIs travel encrypted: the router learns them from spis only.
+def rekey(sa, field):
     for client in (client1, client4):
         ping(client, 500)
     time.sleep(1)
     for client in (client1, client4):
-        for sa, field in (("--ike vpn", "initiator-spi"), ("--child vpn", "spi-in")):
-            before = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
-            client.succeed(f"swanctl --rekey {sa}")
-            client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{before}'")
-        vpnk3.succeed(holds(client))
+        before = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
+        client.succeed(f"swanctl --rekey {sa}")
+        client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{before}'")
     for client in (client1, client4):
         assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+
+with subtest("rekey"):
+    # New SPIs travel encrypted: the router learns them from spis only. Between the rekeys of the IKE and the CHILD
+    # SA, vpnk2 hands client1 and client4 over to vpnk3: their CHILD SAs stem from the keys of the IKE SAs before.
+    rekey("--ike vpn", "initiator-spi")
+    moved(vpnk2, vpnk3, (client1, client4))
+    rekey("--child vpn", "spi-in")
+    for client in (client1, client4):
+        vpnk3.succeed(holds(client))
     carries_on()
 
 with subtest("nat"):
-    # client2 and client3 come from the NAT's IPv4 address. Its entry in clients moves client3's next SA to vpnk3 and
-    # goes once vpnk3 has reported that SA; client2's SA stays at vpnk1 by its SPIs.
-    untouched = client2.succeed(spi)
-    for client in (client2, client3):
-        ping(client, 500)
-    time.sleep(1)
-    router.succeed(f"bpftool map update pinned {clients_map} key hex {key(nat_address)} value hex 67 00 00 00")
-    vpnk1.succeed("swanctl --terminate --ike client3 --force")
-    connected(vpnk3, client3)
+    # client2 and client3 come from the NAT's IPv4 address, with ESP in UDP. vpnk1 hands client3's SAs over to vpnk3,
+    # client2's stay.
+    moved(vpnk1, vpnk3, (client3,), (client2,))
     client3.succeed(f"{sas} | grep -qF encap=yes")
-    outbound = client3.succeed(f"{sas} | grep -o 'spi-out=[0-9a-f]*'").strip().removeprefix("spi-out=")
-    router.wait_until_succeeds(f"bpftool map lookup pinned {sas_map} key hex {key_of_spi(outbound)}")
-    router.succeed(f"bpftool map delete pinned {clients_map} key hex {key(nat_address)}")
-    assert lost(client3) <= 50, "client3 lost more than 500 ms"
-    assert lost(client2) == 0, "client2 lost pings"
-    assert client2.succeed(spi) == untouched, "client2's SA changed"
     vpnk1.succeed(holds(client2))
 
 with subtest("nat-address"):
@@ -196,6 +228,9 @@ with subtest("nat-address"):
     for vpnk, client in ((vpnk1, client2), (vpnk3, client3)):
         vpnk.wait_until_succeeds(f"{sas} | grep -F '{vip[client]}' | grep -qF 'remote-host=10.0.1.53 '")
         assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+    # vpnk3 hands client3 over to vpnk1, which sends to the NAT's new address too.
+    moved(vpnk3, vpnk1, (client3,))
+    vpnk1.succeed(f"{sas} | grep -F '{vip[client3]}' | grep -qF 'remote-host=10.0.1.53 '")
 
 def fill(marks):
     for i, mark in enumerate(marks):
@@ -209,56 +244,52 @@ with subtest("spread"):
     sources = {client1: "2001:db8:1::11", client2: "10.0.1.53", client3: "10.0.1.53", client4: "10.0.1.41"}
     for client, source in sources.items():
         holder = next(vpnk for vpnk in vpnks if vpnk.execute(holds(client))[0] == 0)
+        outbound = client.succeed(f"{sas} | grep -o 'spi-out=[0-9a-f]*'").strip().removeprefix("spi-out=")
         holder.succeed(f"swanctl --terminate --ike {client.name} --force")
-        connected(vpnks[marks[bucket(source)] - 101], client)
+        connects(vpnks[marks[bucket(source)] - 101], client)
+        # The holder's spis has deleted the old SA's SPI.
+        router.wait_until_fails(f"bpftool map lookup pinned {sas_map} key hex {key_of_spi(outbound)}")
     carries_on()
 
 def drain(old, into):
-    # old takes no new connection, then lets go of its clients one by one, each connecting again at into.
+    # old takes no new connection, then hands its clients over to into one by one, while every client pings.
     marks[:] = [100 + int(into.name[-1]) if mark == 100 + int(old.name[-1]) else mark for mark in marks]
     fill(marks)
     moved = [client for client in clients if old.execute(holds(client))[0] == 0]
+    before = {client: client.succeed(spi) for client in clients}
+    ping_all(300 * (len(moved) + 1))
     for client in moved:
-        old.succeed(f"swanctl --terminate --ike {client.name} --force")
-        connected(into, client)
+        move(old, into, client)
+    unchanged(before)
     old.fail(f"{sas} | grep -q state=")
     return moved
 
-def elsewhere(vpnk):
-    return {client: client.succeed(spi) for client in clients if vpnk.execute(holds(client))[0]}
-
-def ping_all():
+def ping_all(count=1000):
     for client in clients:
-        ping(client, 1000)
+        ping(client, count)
     time.sleep(1)
 
 with subtest("drain"):
-    untouched = elsewhere(vpnk1)
-    ping_all()
-    moved = drain(vpnk1, vpnk2)
-    assert moved, "vpnk1 held no client"
-    for client in moved:
-        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
-    for client, before in untouched.items():
-        assert lost(client) == 0, f"{client.name} lost pings"
-        assert client.succeed(spi) == before, f"{client.name}'s SA changed"
+    assert drain(vpnk1, vpnk2), "vpnk1 held no client"
 
 with subtest("rotate"):
     # Each VPNK in turn is drained into the one serviced before it, then switched off and on: every client moves
-    # once.
+    # once, keeping its SAs.
+    before = {client: client.succeed(spi) for client in clients}
     serviced = vpnk1
     for vpnk in vpnks:
         if vpnk is not vpnk1:
-            untouched = elsewhere(vpnk)
             drain(vpnk, serviced)
-            for client, before in untouched.items():
-                assert client.succeed(spi) == before, f"{client.name} moved twice"
         vpnk.shutdown()
         vpnk.start()
         vpnk.wait_for_unit("spis.service")
-        for session in (vpnk.name, f"{vpnk.name}_v4"):
-            intern.wait_until_succeeds(f"birdc show protocols {session} | grep -q Established")
+        vpnk.wait_for_unit("handover.service")
+        # On vpnk's side: intern may still hold the session from before the restart for Established.
+        for session in ("intern", "intern_v4"):
+            vpnk.wait_until_succeeds(f"birdc show protocols {session} | grep -q Established")
         serviced = vpnk
+    for client, ids in before.items():
+        assert client.succeed(spi) == ids, f"{client.name}'s SA changed"
     carries_on()
 
 with subtest("steer-restart"):

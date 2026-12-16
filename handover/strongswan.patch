@@ -1,0 +1,108 @@
+--- a/src/libcharon/plugins/ha/ha_ctl.c
++++ b/src/libcharon/plugins/ha/ha_ctl.c
+@@ -88,13 +88,68 @@
+ }
+ 
+ /**
++ * Raise the up or down event of each CHILD_SA of an IKE_SA
++ */
++static void child_updown(ike_sa_t *ike_sa, bool up)
++{
++	enumerator_t *enumerator;
++	child_sa_t *child_sa;
++
++	enumerator = ike_sa->create_child_sa_enumerator(ike_sa);
++	while (enumerator->enumerate(enumerator, &child_sa))
++	{
++		charon->bus->child_updown(charon->bus, child_sa, up);
++	}
++	enumerator->destroy(enumerator);
++}
++
++/**
++ * Hand a single IKE_SA over to another node: 'p' makes it passive, 'w' takes
++ * its CHILD_SAs down for the listeners while they stay installed, 'a' makes a
++ * passive one active, its CHILD_SAs on the IKE_SA's current addresses and up.
++ */
++static void handover(char op, u_int id)
++{
++	ike_sa_t *ike_sa;
++	ike_sa_state_t state;
++
++	ike_sa = charon->ike_sa_manager->checkout_by_id(charon->ike_sa_manager, id);
++	if (!ike_sa)
++	{
++		DBG1(DBG_CFG, "IKE_SA %u to hand over not found", id);
++		return;
++	}
++	state = ike_sa->get_state(ike_sa);
++	if (op == 'p' && state == IKE_ESTABLISHED)
++	{
++		ike_sa->set_state(ike_sa, IKE_PASSIVE);
++	}
++	else if (op == 'w' && state == IKE_PASSIVE)
++	{
++		child_updown(ike_sa, FALSE);
++	}
++	else if (op == 'a' && state == IKE_PASSIVE)
++	{
++		ike_sa->update_hosts(ike_sa, NULL, NULL, UPDATE_HOSTS_FORCE_CHILDREN);
++		ike_sa->set_state(ike_sa, IKE_ESTABLISHED);
++		child_updown(ike_sa, TRUE);
++	}
++	else
++	{
++		DBG1(DBG_CFG, "IKE_SA %u is %N, ignoring '%c'", id, ike_sa_state_names,
++			 state, op);
++	}
++	charon->ike_sa_manager->checkin(charon->ike_sa_manager, ike_sa);
++}
++
++/**
+  * FIFO dispatching function
+  */
+ static job_requeue_t dispatch_fifo(private_ha_ctl_t *this)
+ {
+ 	int fifo;
+ 	bool oldstate;
+-	char buf[8];
++	char buf[16];
+ 	u_int segment;
+ 	struct stat sb;
+ 
+@@ -137,6 +192,11 @@
+ 				case '*':
+ 					this->cache->resync(this->cache, segment);
+ 					break;
++				case 'a':
++				case 'p':
++				case 'w':
++					handover(buf[0], segment);
++					break;
+ 				default:
+ 					break;
+ 			}
+--- a/src/libcharon/plugins/ha/ha_ike.c
++++ b/src/libcharon/plugins/ha/ha_ike.c
+@@ -261,12 +261,21 @@
+ METHOD(listener_t, ike_update, bool,
+ 	private_ha_ike_t *this, ike_sa_t *ike_sa, host_t *local, host_t *remote)
+ {
++	ha_message_t *m;
++
+ 	if (this->tunnel && this->tunnel->is_sa(this->tunnel, ike_sa))
+ 	{	/* do not sync SA between nodes */
+ 		return TRUE;
+ 	}
+ 	/* address updates are currently only effective on the active node */
+ 	this->attr->update(this->attr, ike_sa, remote);
++
++	m = ha_message_create(HA_IKE_UPDATE);
++	m->add_attribute(m, HA_IKE_ID, ike_sa->get_id(ike_sa));
++	m->add_attribute(m, HA_LOCAL_ADDR, local);
++	m->add_attribute(m, HA_REMOTE_ADDR, remote);
++	this->socket->push(this->socket, m);
++	this->cache->cache(this->cache, ike_sa, m);
+ 	return TRUE;
+ }
+ 

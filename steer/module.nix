@@ -63,10 +63,12 @@ in
       script = ''
         bytes() { echo "$1" | sed "s/../& /g"; }
         while read -r op key value; do
+          sa="pinned /sys/fs/bpf/steer_sas key hex $(bytes "$key")"
           if [ "$op" = update ]; then
-            bpftool map update pinned /sys/fs/bpf/steer_sas key hex $(bytes "$key") value hex $(bytes "$value")
-          else
-            bpftool map delete pinned /sys/fs/bpf/steer_sas key hex $(bytes "$key")
+            bpftool map update $sa value hex $(bytes "$value")
+          # Not once another concentrator, which the SA was handed over to, has reported it.
+          elif bpftool -j map lookup $sa | grep -qF "\"value\":[$(echo "$value" | sed 's/../"0x&",/g; s/,$//')]"; then
+            bpftool map delete $sa
           fi
         done
       '';

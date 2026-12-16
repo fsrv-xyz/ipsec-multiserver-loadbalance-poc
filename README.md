@@ -1,10 +1,10 @@
 # Moving an IPsec client between VPN concentrators
 
-A NixOS VM test: client1 (over IPv6) and client4 (over IPv4) move from vpnk1 to vpnk2, vpnk3 and back to vpnk1, keeping
-their addresses, while pings and a TCP connection run through the tunnel. client2 and client3 sit behind one IPv4
+A NixOS VM test: client1 (over IPv6) and client4 (over IPv4) move from vpnk1 to vpnk2, vpnk3 and back to vpnk1, while
+pings and a TCP connection run through the tunnel. Each VPNK hands their SAs over to the next, keys, message IDs and
+sequence numbers included: the clients keep their SAs and lose no packet. client2 and client3 sit behind one IPv4
 NAT: client3 moves to vpnk3, client2 stays on vpnk1. New connections then spread over the VPNKs, and vpnk1 is drained.
-Every link and every tunnel carries IPv4 and IPv6. No redirect: a moved client only has to connect again when the VPNK
-deletes its SA.
+Every link and every tunnel carries IPv4 and IPv6.
 
 ```sh
 nix build -L .#checks.x86_64-linux.move
@@ -22,9 +22,10 @@ client3 10.0.5.30 ──┘   10.0.1.50
 Unlike in the drawing, vpnk2 has a link to the router, as the others.
 
 ```
-steer/   steer.c and services.steer, for the router
-spis/    spis and services.spis, for each VPN concentrator
-test/    the test: default.nix puts together the nodes (client, nat, router, vpnk, intern) and test.py
+steer/     steer.c and services.steer, for the router
+spis/      spis and services.spis, for each VPN concentrator
+handover/  handover and services.handover, for each VPN concentrator, with a patch to strongSwan's ha plugin
+test/      the test: default.nix puts together the nodes (client, nat, router, vpnk, intern) and test.py
 ```
 
 ## Steering
@@ -37,7 +38,8 @@ NAT), over IPv4 or IPv6, and takes the first mark it finds in three maps:
 1. `steer_sas`: an SPI and its mark, set by the VPNKs. `spis` (`spis/main.go`) runs on every VPNK, lists charon's SAs
    over vici after every change charon reports, and sends the router one line per SPI that came or went. On the router
    the socket unit `steer-sas` takes the lines on port 4711 and writes them into `steer_sas` with bpftool. So an SA
-   reaches the VPNK that holds it, from whatever address the client sends, through rekeys too.
+   reaches the VPNK that holds it, from whatever address the client sends, through rekeys too. The router deletes an
+   SPI only while it still leads to the VPNK that reports it gone: after a handover, the target has reported it.
 2. `steer_clients`: a client's address and its mark, set by the operator to move the client's next connection. An
    IPv4 address is held as IPv4-mapped IPv6 address, `::ffff:a.b.c.d`.
 3. `steer_buckets`: 16 marks, set by the operator, one of which a hash of the sender's address (IPv4 mapped as above)
@@ -49,12 +51,40 @@ keeps them. After a crash of the router they are empty. `spis` then learns from 
 default) that its connection is gone, starts over and reports every SPI again.
 
 Each VPNK takes its inbound ESP SPIs from its own range, 0x*n*0000000 to 0x*n*fffffff (`charon.spi_min`, `spi_max`), so
-that no two VPNKs report the same one. strongSwan reads these as signed 32-bit numbers and falls back to its default
-for larger ones, so a range above 0x7fffffff, like the default 0xc0000000 to 0xcfffffff, cannot be split this way.
+that no two VPNKs report the same one, but for handed-over SAs, which keep their SPIs. strongSwan reads these as signed
+32-bit numbers and falls back to its default for larger ones, so a range above 0x7fffffff, like the default 0xc0000000
+to 0xcfffffff, cannot be split this way.
 
 A client's one CHILD SA carries both families. On each VPNK, strongSwan's updown writes the addresses of the clients
 connected there into table 100, an IPv6 and an IPv4 one each, and BIRD announces them to intern over a BGP session
 per family.
+
+## Handover
+
+```sh
+vpnk1$ handover move client1 '[2001:db8:3::12]:4712'
+```
+
+moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keeps its SAs and notices nothing.
+
+- **The record.** charon's `ha` plugin sends a message for every change of an SA: the key exchange's secret and the
+  nonces, from which the keys follow, identities, addresses, virtual IPs, message IDs, each CHILD SA. `handover`
+  (`handover/main.go`) takes them on 127.0.0.2 and keeps them per IKE SA, with those of the IKE SAs it rekeyed, as its
+  CHILD SAs may stem from their keys. They stay on the VPNK until a move, and go to its target only.
+- **The move.** The source makes the IKE SA passive: charon no longer answers or sends for it, while its CHILD SAs keep
+  carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to the target's `handover` over TCP.
+  The target's charon recreates the SAs from the record, passive. `handover` sets their sequence numbers
+  (`XFRM_MSG_NEWAE`) and activates them: updown writes the client's routes, BIRD announces them, `spis` reports the
+  SPIs and the router sends the client's packets to the target. The source then takes its routes down, waits 2 s for
+  intern to follow, and deletes its passive copy, which sends the client nothing.
+- **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
+  sends as replayed. The target counts on from 2^20 above the source, for what the source still encrypts until
+  intern's route moves.
+- **The patch** (`handover/strongswan.patch`) adds commands for one IKE SA, by its unique ID, to the plugin's control
+  FIFO, `/var/run/charon.ha`: `p` makes it passive, `a` makes it active, its CHILD SAs moved to its current addresses
+  and reported up to updown and vici, `w` reports them down. The FIFO's own commands take or drop whole segments, all
+  SAs whose peer address hashes alike, and destroy the half-open ones among them. The patch also sends address changes
+  (MOBIKE, NAT), which the plugin keeps to the node they happen on. Heartbeat and segments stay off: no ClusterIP.
 
 ## The modules
 
@@ -70,28 +100,29 @@ services.steer = { interface = "clients"; tables = [ 101 102 103 ]; };
 
 # each concentrator: where steer takes the reports, and its own mark
 services.spis = { router = "[2001:db8:2::1]:4711"; mark = 101; };
+
+# each concentrator: where it takes SAs from the others; brings the patched strongSwan with its ha plugin
+services.handover = { enable = true; listen = "[2001:db8:3::11]:4712"; };
 ```
 
 The routes of the service addresses in those tables, the filter that keeps clients off the concentrators' own
-addresses, the SPI ranges and the client connections are the hosts' own configuration; `test/` shows each.
+addresses, the one that keeps `handover`'s port to the other concentrators, the SPI ranges and the client connections
+are the hosts' own configuration; `test/` shows each. Clients reach the inside addresses through their tunnels too.
 
 ## Operating
 
-Move client1 to vpnk3 (mark 103, 0x67), and back to the buckets; for client4, the key is `::ffff:10.0.1.40`, `00 00 00
-00 00 00 00 00 00 00 ff ff 0a 00 01 28`:
+Move client1 to vpnk3, its SAs by handover, its next connections by `steer_clients` (mark 103, 0x67); for client4,
+the key is `::ffff:10.0.1.40`, `00 00 00 00 00 00 00 00 00 00 ff ff 0a 00 01 28`:
 
 ```sh
 router$ bpftool map update pinned /sys/fs/bpf/steer_clients \
           key hex 20 01 0d b8 00 01 00 00 00 00 00 00 00 00 00 10 value hex 67 00 00 00
-vpnk1$  swanctl --terminate --ike client1 --force
-router$ bpftool map delete pinned /sys/fs/bpf/steer_clients key hex 20 01 0d b8 00 01 00 00 00 00 00 00 00 00 00 10
-vpnk3$  swanctl --terminate --ike client1 --force
+vpnk1$  handover move client1 '[2001:db8:3::13]:4712'
 ```
 
-The client gets the DELETE and connects to the service address again, which now leads to the other VPNK. That VPNK
-gives it the same addresses. Behind a NAT, put the NAT's address into `steer_clients` only until the target has
-reported the moved client's new SA (`bpftool map lookup` on `steer_sas` for its SPI): from then on that SA goes by its
-SPIs.
+`handover move` returns once the target holds the SAs and the source has let go of them. Behind a NAT, the handover
+alone moves one client: the NAT's address in `steer_clients` would take the next connections of all clients behind it
+along.
 
 Spread new connections over the three VPNKs, bucket *i* to mark 101 + *i* mod 3:
 
@@ -101,9 +132,8 @@ router$ for i in $(seq 0 15); do
         done
 ```
 
-Drain vpnk1: give its buckets to another VPNK, point any `steer_clients` entry with its mark elsewhere, then terminate
-its SAs one by one, each client connecting again where its bucket now points. Its existing SAs keep reaching it by
-their SPIs until then.
+Drain vpnk1: give its buckets to another VPNK, point any `steer_clients` entry with its mark elsewhere, then hand its
+SAs over one by one. Its existing SAs keep reaching it by their SPIs until then.
 
 Rotate the fleet by draining each VPNK into the one serviced just before it: every client then moves once per round.
 
@@ -114,37 +144,38 @@ The pings that count losses go over IPv6.
 
 | Subtest | |
 |---|---|
-| `bgp`, `connect` | intern peers with all VPNKs over both families; all clients connect to vpnk1 and reach intern over both |
+| `bgp`, `connect` | intern peers with all VPNKs over both families; all clients connect to vpnk1 and reach intern over both, but not `handover` on vpnk1 |
 | `tcp` | a TCP connection from client1 to intern |
-| `vpnk1-vpnk2`, `vpnk2-vpnk3`, `vpnk3-vpnk1` | during the moves of client1 and client4, they and client2 ping every 10 ms. Afterwards each mover lost at most 50 and has one SA, with the same addresses, at the target; the source has none; intern routes its addresses to the target; client1's TCP connection carries on. client2 lost none and still has the same SA at vpnk1 |
-| `roam` | client1 and client4, moved to vpnk3, change to addresses `steer_clients` does not hold, client1 over IPv6, client4 over IPv4. Afterwards they are still at vpnk3 through the service address, lost at most 50 pings each, and client1's TCP connection carries on |
-| `rekey` | client1 and client4 rekey their IKE SA, then their CHILD SA, from those addresses. They stay at vpnk3, lose at most 50 pings each, and client1's TCP connection carries on |
-| `nat` | client3 moves to vpnk3 behind the IPv4 NAT, by the NAT's address in `steer_clients` until vpnk3 has reported its SA, with ESP in UDP. client3 lost at most 50 pings; client2, from the same address, lost none and still has the same SA at vpnk1 |
-| `nat-address` | the NAT changes its IPv4 address, which its clients do not notice. Afterwards vpnk1 and vpnk3 send to the new one; client2 and client3 lost at most 50 pings each |
-| `spread` | the buckets are filled as above; every client connects again and lands where the hash of its sender address says: client1 at vpnk3, client4 at vpnk2, client2 and client3 together at vpnk1 |
-| `drain` | vpnk1's buckets go to vpnk2, vpnk1 terminates its SAs one by one. Afterwards vpnk1 holds none, client2 and client3 are at vpnk2, each lost at most 50 pings; client1 and client4 lost none and have the same SAs |
-| `rotate` | vpnk2 and vpnk3 are drained, each into the VPNK serviced before it, and every VPNK is switched off and on. Every client moves once, keeping its addresses; the others keep their SAs; client1's TCP connection carries on |
+| `vpnk1-vpnk2`, `vpnk2-vpnk3`, `vpnk3-vpnk1` | client1 and client4 are handed over, their next connections steered to the target by `steer_clients`, while they and client2 ping every 10 ms. None of them lost a ping or changed its IKE or ESP SPIs. The source holds no SA of the movers, intern routes their addresses to the target, the router steers their SPIs there; client1's TCP connection carries on. client2 stays at vpnk1 |
+| `refused` | vpnk1 hands client1 over to a port nobody listens on: the move fails, client1 stays at vpnk1, active, with the same SAs and no ping lost |
+| `roam` | client1 and client4, handed over to vpnk3, change to addresses `steer_clients` does not hold, client1 over IPv6, client4 over IPv4. They stay at vpnk3 through the service address, losing at most 50 pings each. vpnk3 then hands them over to vpnk2 at the new addresses, no ping lost, SAs unchanged |
+| `rekey` | client1 and client4 rekey their IKE SA at vpnk2, which then hands them over to vpnk3, where they rekey their CHILD SA. Each rekey loses at most 50 pings, the handover none; client1's TCP connection carries on |
+| `nat` | vpnk1 hands client3 over to vpnk3, behind the IPv4 NAT, with ESP in UDP. client3 and client2, from the same address, lost no ping and keep their SAs; client2 stays at vpnk1 |
+| `nat-address` | the NAT changes its IPv4 address, which its clients do not notice. Afterwards vpnk1 and vpnk3 send to the new one; client2 and client3 lost at most 50 pings each. vpnk3 then hands client3 over to vpnk1, which sends to the new address too, no ping lost |
+| `spread` | the buckets are filled as above; every client connects again and lands where the hash of its sender address says: client1 at vpnk3, client4 at vpnk2, client2 and client3 together at vpnk1. The router forgets the SPIs of the SAs they left |
+| `drain` | vpnk1's buckets go to vpnk2, vpnk1 hands its SAs over one by one. Afterwards vpnk1 holds none, client2 and client3 are at vpnk2; no client lost a ping or changed its SAs |
+| `rotate` | vpnk2 and vpnk3 are drained, each into the VPNK serviced before it once that has its BGP sessions back, and every VPNK is switched off and on. Every client moves once, loses no ping and keeps its SAs; client1's TCP connection carries on |
 | `steer-restart` | `steer` restarts while all clients ping: each keeps its SA, at most 50 pings lost |
 | `router-crash` | the router crashes and boots with empty maps: every client reaches intern again over both families through its old SA, client1 at vpnk2 |
 
-Measured in pings at 10 ms (KVM, 2026-12-15, four runs):
+Measured in pings at 10 ms (KVM, 2026-12-16, three runs):
 
 | | client1, over IPv6 | client4, over IPv4 |
 |---|---|---|
-| vpnk1 to vpnk2 | 10 to 13 | 7 |
-| vpnk2 to vpnk3 | 11 to 16 | 7 or 8 |
-| vpnk3 to vpnk1 | 8 or 9 | 6 or 7 |
-| address change | 10 or 11 | 0 |
-| both rekeys | 3 or 4 | 2 or 3 |
+| each handover | 0 | 0 |
+| address change | 2 to 4 | 9 or 10 |
+| IKE rekey | 0 | 0 |
+| CHILD rekey | 1 to 4 | 2 or 3 |
 
-Behind the IPv4 NAT, client3 lost 9 when it moved, client2 and client3 1 each when the NAT changed its address, and
-6 or 7 each in the drain. client1 at vpnk2 lost 9 to 13 while `steer` restarted. Clients not moving lost none. After
-the router's crash, every client was back 11 to 21 s after the crash, the router's boot included, once `spis` had
-started over.
+Behind the IPv4 NAT, client2 and client3 lost none in the handovers and 1 each when the NAT changed its address.
+client1 at vpnk2 lost 10 to 13 while `steer` restarted. After the router's crash, every client was back 11 to 21 s
+after the crash, the router's boot included, once `spis` had started over (2026-12-15).
 
-Each of these makes the test fail: no `spis` on vpnk3 (`roam`), `steer_clients` looked up before `steer_sas` (client2
-in `nat`), no reading of ESP in UDP (client3 in `nat`), no `steer_buckets` (`spread`), no reading of IPv4 (client4
-in the first move).
+Each of these makes the test fail: no sequence numbers set at the target (client4 in `vpnk1-vpnk2`), a router that
+deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs a rekeyed one came from (`rekey`),
+`steer_clients` looked up before `steer_sas` (client1 in `vpnk1-vpnk2`), no reading of IPv4 (client4 in
+`vpnk1-vpnk2`), no `spis` on vpnk3 (`vpnk2-vpnk3`), no reading of ESP in UDP (client3 in `nat`), no `steer_buckets`
+(`spread`).
 
 ## What a move needs
 
@@ -160,11 +191,24 @@ in the first move).
 - **Clients reach the VPNKs at the service addresses only.** The VPNKs advertise their other addresses to the client
   (MOBIKE `ADD_6_ADDR`, `ADD_4_ADDR`, the inside ones too). After an address change the client would otherwise reach
   the VPNK at its outside address, past `steer`. The router drops what clients send to the VPNKs' link.
-- **The steering before the SA goes.** Otherwise the client connects to the old VPNK again.
+- **The same connections on every VPNK.** The target's charon finds the handed-over SA's connection by its name.
+- **The source passive before its record leaves.** An IKE request it answered afterwards would put the target's
+  message IDs behind the client's.
 
 ## Limits
 
 - **Nothing secures the lines to the router.** Anyone who reaches port 4711 can steer any SA.
+- **The handover carries keys in clear** over the inside link, and anyone who reaches `handover`'s port can install
+  SAs on a VPNK.
+- **`handover` knows the SAs it saw begin.** After its restart, an SA from before is handed over only once the
+  client has connected again.
+- **The source's last packets must reach the client before the target's first.** One that arrives later is below the
+  client's replay window and dropped. The paths are equally long here.
+- **The source waits a fixed 2 s** before it deletes its copy, for intern's route and the router's map to have moved
+  to the target. Nothing confirms that they have.
+- **A source may allocate an inbound SPI again that a handed-over SA still uses** elsewhere: both VPNKs then report it,
+  and the router steers it to the last one.
+- **Not carried:** extended sequence numbers. `handover` refuses such SAs.
 - **A crash of the router cuts the SAs on VPNKs other than vpnk1** until `spis` has reported them again, up to a
   keepalive interval after the boot. It also empties `steer_clients` and `steer_buckets`: new connections go to vpnk1
   until the operator fills them again.
@@ -173,7 +217,7 @@ in the first move).
 - **The hash spreads addresses, not load.** With 16 buckets and few addresses, as in the test, the VPNKs get uneven
   shares.
 - **Not tested:** ESP in UDP over IPv6, i.e. a client behind an IPv6 NAT. steer reads it with the code it reads IPv4
-  with, after a fixed-size header.
+  with, after a fixed-size header. A handover while an IKE exchange is under way.
 - **After an address change, strongSwan's client sends new connections outside the tunnel.** charon's route in table
   220 no longer names the tunnel address as its source, so they leave from the new underlay address. Sockets bound to
   the tunnel address, like the TCP connection, are not affected.
