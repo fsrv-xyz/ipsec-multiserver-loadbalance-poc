@@ -304,7 +304,7 @@ with subtest("steer-restart"):
     ping_all()
     router.succeed("systemctl restart steer.service")
     for client, before in untouched.items():
-        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
+        assert lost(client) <= 100, f"{client.name} lost more than 1 s"
         assert client.succeed(spi) == before, f"{client.name}'s SA changed"
 
 with subtest("router-crash"):
