@@ -87,6 +87,8 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   and reported up to updown and vici, `w` reports them down. The FIFO's own commands take or drop whole segments, all
   SAs whose peer address hashes alike, and destroy the half-open ones among them. The patch also sends address changes
   (MOBIKE, NAT), which the plugin keeps to the node they happen on. Heartbeat and segments stay off: no ClusterIP.
+  charon reads one command per opening of the FIFO and drops one written while it acts on another: `handover` repeats
+  each until it sees it take effect.
 
 ## The modules
 
