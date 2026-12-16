@@ -47,6 +47,9 @@ const (
 	deadline = 30 * time.Second
 	// How long a move waits for an IKE or CHILD SA being rekeyed.
 	settle = 10 * time.Second
+	// How long a source whose commit went unanswered keeps asking the target whether it took the SA, and how much
+	// longer than the source the target waits for the commit: the source asks first.
+	confirming = 15 * time.Second
 )
 
 type request struct {
@@ -60,6 +63,8 @@ type transfer struct {
 	Messages [][]byte
 	Replay   map[uint32]netlink.XfrmReplayState
 	Remote   string
+	// Whether the target has the SA active, asked by a source whose commit went unanswered.
+	Ask bool
 }
 
 type reply struct {
@@ -96,6 +101,27 @@ func move(ike, to string) {
 	}
 }
 
+// confirm asks the target whether it has the SA active, until it answers or the time is up.
+func confirm(to string, t transfer) (took, answered bool) {
+	ask := transfer{Name: t.Name, IKE: t.IKE, Ask: true}
+	for until := time.Now().Add(confirming); time.Now().Before(until); time.Sleep(time.Second) {
+		conn, err := net.DialTimeout("tcp", to, time.Second)
+		if err != nil {
+			continue
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var r reply
+		if err = json.NewEncoder(conn).Encode(ask); err == nil {
+			err = json.NewDecoder(conn).Decode(&r)
+		}
+		conn.Close()
+		if err == nil {
+			return r.Error == "", true
+		}
+	}
+	return false, false
+}
+
 func answer(dec *json.Decoder) error {
 	var r reply
 	if err := dec.Decode(&r); err != nil {
@@ -115,10 +141,12 @@ type daemon struct {
 	// opening of its FIFO.
 	sync.Mutex
 	vici *vici.Session
+	// SAs taken but not activated, whose source asked whether they were: a commit arriving after must not activate them.
+	asked map[ikeID]bool
 }
 
 func serve(ha, charon, listen string) {
-	d := &daemon{store: store{sas: map[ikeID]*lineage{}}}
+	d := &daemon{store: store{sas: map[ikeID]*lineage{}}, asked: map[ikeID]bool{}}
 	var err error
 	if d.charon, err = net.ResolveUDPAddr("udp", charon); err != nil {
 		log.Fatal(err)
@@ -144,7 +172,7 @@ func serve(ha, charon, listen string) {
 	}
 
 	go d.record()
-	go accept(peers, deadline, d.take)
+	go accept(peers, deadline+confirming, d.take)
 	accept(operator, 0, func(dec *json.Decoder, _ *json.Encoder) error {
 		var r request
 		if err := dec.Decode(&r); err != nil {
@@ -239,7 +267,18 @@ func (d *daemon) give(name, to string) error {
 		return err
 	})
 	if err != nil && sent {
-		return fmt.Errorf("%w; no word whether %s took %s, left passive here, sent on there", err, to, name)
+		took, answered := confirm(to, t)
+		switch {
+		case took:
+			err = nil
+		case answered:
+			det.clear()
+			return fmt.Errorf("%w; %s did not take it, %s stays here: %v", err, to, name, d.locked(func() error {
+				return d.resume(sa)
+			}))
+		default:
+			return fmt.Errorf("%w; no word whether %s took %s, left passive here, sent on there", err, to, name)
+		}
 	}
 	if err != nil {
 		if det != nil {
@@ -358,6 +397,9 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 	if err := dec.Decode(&t); err != nil {
 		return err
 	}
+	if t.Ask {
+		return d.locked(func() error { return d.holds(t) })
+	}
 	var sa ikeSA
 	err := d.locked(func() (err error) {
 		sa, err = d.recreate(t)
@@ -371,6 +413,10 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 		err = dec.Decode(&commit)
 	}
 	return d.locked(func() error {
+		if err == nil && d.asked[t.IKE] {
+			err = errors.New("the source asked before the commit came")
+		}
+		delete(d.asked, t.IKE)
 		if err == nil {
 			err = d.activate(sa)
 		}
@@ -379,6 +425,24 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 		}
 		return err
 	})
+}
+
+// holds tells a source whose commit went unanswered whether the SA is active here. If not yet, it will not be: the
+// passive copy goes once the source has its own back, as the detour sends here until then.
+func (d *daemon) holds(t transfer) error {
+	if _, err := d.wait(t.Name, t.IKE, "ESTABLISHED", nil, "", 0); err == nil {
+		return nil
+	}
+	if _, err := d.wait(t.Name, t.IKE, "PASSIVE", nil, "", 0); err == nil {
+		d.asked[t.IKE] = true
+		time.AfterFunc(linger, func() {
+			d.locked(func() error {
+				d.discard(t.Name, t.IKE)
+				return nil
+			})
+		})
+	}
+	return fmt.Errorf("%s does not have %s active", t.IKE, t.Name)
 }
 
 func (d *daemon) recreate(t transfer) (ikeSA, error) {
