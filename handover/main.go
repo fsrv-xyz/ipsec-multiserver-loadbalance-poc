@@ -272,16 +272,16 @@ func (d *daemon) give(name, to string) error {
 		case took:
 			err = nil
 		case answered:
-			det.clear()
-			return fmt.Errorf("%w; %s did not take it, %s stays here: %v", err, to, name, d.locked(func() error {
-				return d.resume(sa)
-			}))
+			err = fmt.Errorf("%w; %s did not take it", err, to)
 		default:
 			return fmt.Errorf("%w; no word whether %s took %s, left passive here, sent on there", err, to, name)
 		}
 	}
 	if err != nil {
 		if det != nil {
+			if err := overtake(sa, t); err != nil {
+				log.Print(err)
+			}
 			det.clear()
 		}
 		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.resume(sa) }))
@@ -351,6 +351,20 @@ func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
 
 func (d *daemon) activate(sa ikeSA) error {
 	return d.await(sa, "a", "ESTABLISHED")
+}
+
+// overtake raises the SA's outbound sequence numbers past those the target may have sent through the detour: the
+// client would drop what the source sends as replayed.
+func overtake(sa ikeSA, t transfer) error {
+	now, err := replays(spis(sa.out))
+	if err != nil {
+		return err
+	}
+	for spi, r := range now {
+		r.OSeq = max(r.OSeq, t.Replay[spi].OSeq+seqMargin)
+		now[spi] = r
+	}
+	return setReplays(now)
 }
 
 // resume takes the SA back where export made it passive: its CHILD SAs were never reported down.
