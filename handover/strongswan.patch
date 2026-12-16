@@ -1,6 +1,6 @@
 --- a/src/libcharon/plugins/ha/ha_ctl.c
 +++ b/src/libcharon/plugins/ha/ha_ctl.c
-@@ -88,13 +88,68 @@
+@@ -88,13 +88,73 @@
  }
  
  /**
@@ -22,7 +22,8 @@
 +/**
 + * Hand a single IKE_SA over to another node: 'p' makes it passive, 'w' takes
 + * its CHILD_SAs down for the listeners while they stay installed, 'a' makes a
-+ * passive one active, its CHILD_SAs on the IKE_SA's current addresses and up.
++ * passive one active, its CHILD_SAs on the IKE_SA's current addresses and up,
++ * 'r' makes it active again where 'p' made it passive.
 + */
 +static void handover(char op, u_int id)
 +{
@@ -50,6 +51,10 @@
 +		ike_sa->set_state(ike_sa, IKE_ESTABLISHED);
 +		child_updown(ike_sa, TRUE);
 +	}
++	else if (op == 'r' && state == IKE_PASSIVE)
++	{
++		ike_sa->set_state(ike_sa, IKE_ESTABLISHED);
++	}
 +	else
 +	{
 +		DBG1(DBG_CFG, "IKE_SA %u is %N, ignoring '%c'", id, ike_sa_state_names,
@@ -70,12 +75,13 @@
  	u_int segment;
  	struct stat sb;
  
-@@ -137,6 +192,11 @@
+@@ -137,6 +197,12 @@
  				case '*':
  					this->cache->resync(this->cache, segment);
  					break;
 +				case 'a':
 +				case 'p':
++				case 'r':
 +				case 'w':
 +					handover(buf[0], segment);
 +					break;

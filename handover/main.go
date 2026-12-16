@@ -245,7 +245,7 @@ func (d *daemon) give(name, to string) error {
 		if det != nil {
 			det.clear()
 		}
-		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.activate(sa) }))
+		return fmt.Errorf("%w; %s stays here: %v", err, name, d.locked(func() error { return d.resume(sa) }))
 	}
 
 	if err := d.locked(func() error { return d.withdraw(sa) }); err != nil {
@@ -272,12 +272,12 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 	}
 	sa := sas[0]
 	if err := d.await(sa, "p", "PASSIVE"); err != nil {
-		return sa, transfer{}, fmt.Errorf("%w; %s stays here: %v", err, name, d.activate(sa))
+		return sa, transfer{}, fmt.Errorf("%w; %s stays here: %v", err, name, d.resume(sa))
 	}
 	// Passive, its record no longer changes; one of its CHILD SAs may have been rekeyed just before.
 	t, err := d.snapshot(sa)
 	if err != nil {
-		if err := d.activate(sa); err != nil {
+		if err := d.resume(sa); err != nil {
 			return sa, t, fmt.Errorf("%s left passive: %w", name, err)
 		}
 	}
@@ -312,6 +312,11 @@ func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
 
 func (d *daemon) activate(sa ikeSA) error {
 	return d.await(sa, "a", "ESTABLISHED")
+}
+
+// resume takes the SA back where export made it passive: its CHILD SAs were never reported down.
+func (d *daemon) resume(sa ikeSA) error {
+	return d.await(sa, "r", "ESTABLISHED")
 }
 
 // hand passes the transfer to the handover at to and, once that is ready and before has done, commits: until then the
