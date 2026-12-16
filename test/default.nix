@@ -1,8 +1,7 @@
-# client1 (IPv6) and client4 (IPv4) move from vpnk1 to vpnk2, vpnk3 and back to vpnk1, keeping their addresses, while
-# pings and a TCP connection run through the tunnel: the router sends their packets to the next VPNK, the old one
-# deletes the SA, the client connects again. client2 stays on vpnk1 untouched, behind an IPv4 NAT it shares with
-# client3, which moves too. Every link, and every tunnel, carries IPv4 and IPv6. Unlike in the drawing, vpnk2 has a
-# link to the router, as the others.
+# client1 (IPv6) and client4 (IPv4) move from vpnk1 to vpnk2, vpnk3 and back to vpnk1, keeping their SAs, while pings
+# and a TCP connection run through the tunnel: the old VPNK hands the SAs over to the next, the router follows their
+# SPIs. client2 stays on vpnk1 untouched, behind an IPv4 NAT it shares with client3, which moves too. Every link, and
+# every tunnel, carries IPv4 and IPv6. Unlike in the drawing, vpnk2 has a link to the router, as the others.
 { lib, ... }:
 let
   service = { v6 = "2001:db8:4::1"; v4 = "10.0.4.1"; };
