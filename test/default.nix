@@ -1,30 +1,37 @@
-# client1 (IPv6) and client4 (IPv4) move from vpnk1 to vpnk2, vpnk3 and back to vpnk1, keeping their SAs, while pings
-# and a TCP connection run through the tunnel: the old VPNK hands the SAs over to the next, the router follows their
-# SPIs. client2 stays on vpnk1 untouched, behind an IPv4 NAT it shares with client3, which moves too. Every link, and
-# every tunnel, carries IPv4 and IPv6. Unlike in the drawing, vpnk2 has a link to the router, as the others.
-{ lib, ... }:
+# The nodes both tests share: clients, on the router's link or behind the NAT, the router, three VPNKs and intern. Every
+# link, and every tunnel, carries IPv4 and IPv6. Unlike in the drawing, vpnk2 has a link to the router, as the others.
+{ name, script, clients }:
+{ lib, hostPkgs, ... }:
 let
   service = { v6 = "2001:db8:4::1"; v4 = "10.0.4.1"; };
   natAddress = { v6 = "2001:db8:1::50"; v4 = "10.0.1.50"; };
   # Behind the NAT on lan 5, else on the router's link to the clients, lan 1; outer is the family of the tunnel itself.
-  client = { host, nat ? false, outer ? "v6" }: rec {
-    inherit outer;
+  # auth: psk, a key both hold; pubkey, certificates both ways; eap, the client by EAP-MSCHAPv2, the VPNK by its
+  # certificate.
+  client = { host, nat ? false, outer ? "v6", auth ? "psk", libreswan ? false }: rec {
+    inherit outer auth libreswan;
     lan = if nat then 5 else 1;
     address = { v6 = "2001:db8:${toString lan}::${toString host}"; v4 = "10.0.${toString lan}.${toString host}"; };
     vip = { v6 = "2001:db8:100::${toString host}"; v4 = "10.100.0.${toString host}"; };
   };
-  clients = lib.mapAttrs (_: client) {
-    client1 = { host = 10; };
-    client2 = { host = 20; nat = true; outer = "v4"; };
-    client3 = { host = 30; nat = true; outer = "v4"; };
-    client4 = { host = 40; outer = "v4"; };
-  };
+  all = lib.mapAttrs (_: client) clients;
   psk = name: { id = { vpn = "vpn.test"; client = name; }; secret = "move"; };
-  vpnk = n: import ./vpnk.nix { inherit n psk service clients; };
-  python = attr: "{${lib.concatMapAttrsStringSep ", " (name: client: ''${name}: "${attr client}"'') clients}}";
+  pki = hostPkgs.runCommand "pki" { nativeBuildInputs = [ hostPkgs.strongswan ]; } ''
+    mkdir $out
+    export STRONGSWAN_CONF=$(mktemp)
+    pki --gen --type ed25519 --outform pem > $out/ca.key
+    pki --self --ca --in $out/ca.key --dn CN=ca --outform pem > $out/ca.pem
+    for id in vpn.test ${lib.concatStringsSep " " (lib.attrNames all)}; do
+      pki --gen --type ed25519 --outform pem > $out/$id.key
+      pki --pub --in $out/$id.key | pki --issue --cacert $out/ca.pem --cakey $out/ca.key --dn CN=$id --san $id \
+        --outform pem > $out/$id.pem
+    done
+  '';
+  vpnk = n: import ./vpnk.nix { inherit n psk pki service; clients = all; };
+  python = attr: "{${lib.concatMapAttrsStringSep ", " (name: client: ''${name}: "${attr client}"'') all}}";
 in
 {
-  name = "move";
+  inherit name;
 
   defaults = {
     virtualisation.memorySize = 384;
@@ -34,7 +41,9 @@ in
     networking.firewall.enable = false;
   };
 
-  nodes = lib.mapAttrs (name: client: import ./client.nix (client // { inherit name service psk; })) clients // {
+  nodes = lib.mapAttrs (name: client:
+    import (if client.libreswan then ./libreswan.nix else ./client.nix) (client // { inherit name service psk pki; })
+  ) all // {
     nat = import ./nat.nix { address = natAddress; };
     router = import ./router.nix { inherit service; };
     vpnk1 = vpnk 1;
@@ -44,11 +53,12 @@ in
   };
 
   testScript = ''
+    clients = (${lib.concatStringsSep ", " (lib.attrNames (lib.filterAttrs (_: client: !client.libreswan) all))},)
     service = {"v6": "${service.v6}", "v4": "${service.v4}"}
-    nat_address = "${natAddress.v4}"
+    nat_address = {"v6": "${natAddress.v6}", "v4": "${natAddress.v4}"}
     address = ${python (client: client.address.${client.outer})}
     outer = ${python (client: client.outer)}
     vip = ${python (client: client.vip.v6)}
     vip4 = ${python (client: client.vip.v4)}
-  '' + builtins.readFile ./test.py;
+  '' + lib.concatMapStrings builtins.readFile [ ./lib.py ./setup.py script ];
 }

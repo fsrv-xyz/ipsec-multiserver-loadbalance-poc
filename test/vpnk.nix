@@ -1,13 +1,28 @@
 # A VPN concentrator between the router (outside) and the internal network (inside). Each holds the service addresses
 # the clients connect to; the router decides per client which one gets its packets, and spis tells it which SAs are
 # here. updown writes the clients' addresses into table 100, BIRD announces them to intern.
-{ n, psk, service, clients }:
+{ n, psk, pki, service, clients }:
 { lib, pkgs, ... }:
 let
+  # Counts the CHILD SAs up per client address: in a reauthentication, the new one comes up before the old goes down.
   updown = pkgs.writeShellScript "updown" ''
+    exec 9>>/run/updown.lock
+    ${pkgs.util-linux}/bin/flock 9
+    count=/run/updown-$(echo "$PLUTO_PEER_CLIENT" | tr / _)
+    n=$(cat "$count" 2>/dev/null || echo 0)
     case "$PLUTO_VERB" in
-      up-client*) ${pkgs.iproute2}/bin/ip route replace "$PLUTO_PEER_CLIENT" dev lo table 100 ;;
-      down-client*) ${pkgs.iproute2}/bin/ip route del "$PLUTO_PEER_CLIENT" dev lo table 100 ;;
+      up-client*)
+        echo $((n + 1)) > "$count"
+        ${pkgs.iproute2}/bin/ip route replace "$PLUTO_PEER_CLIENT" dev lo table 100
+        ;;
+      down-client*)
+        if [ "$n" -gt 1 ]; then
+          echo $((n - 1)) > "$count"
+        else
+          rm -f "$count"
+          ${pkgs.iproute2}/bin/ip route del "$PLUTO_PEER_CLIENT" dev lo table 100
+        fi
+        ;;
     esac
   '';
 in
@@ -32,6 +47,7 @@ in
   boot.kernel.sysctl = { "net.ipv6.conf.all.forwarding" = 1; "net.ipv4.ip_forward" = 1; };
 
   environment.systemPackages = [ pkgs.strongswan ];
+  environment.etc."swanctl/private/vpn.test.pem".source = "${pki}/vpn.test.key";
   services.strongswan-swanctl = {
     enable = true;
     # Its own range of inbound ESP SPIs, by which the router's map tells the VPNKs apart. strongSwan reads the bounds
@@ -45,20 +61,33 @@ in
     # A connection and a pool of one address per family and client identity, the same on every VPNK: a pool hands out
     # its next free address, not the one asked for.
     swanctl = {
-      connections = lib.mapAttrs (name: _: {
+      connections = lib.mapAttrs (name: client: {
         pools = [ "${name}-v6" "${name}-v4" ];
         # The client expects the same identity whichever VPNK it reaches.
-        local.psk = { auth = "psk"; id = "vpn.test"; };
-        remote.psk = { auth = "psk"; id = name; };
+        local.main =
+          (if client.auth == "psk" then { auth = "psk"; } else { auth = "pubkey"; certs = [ "${pki}/vpn.test.pem" ]; })
+          // { id = "vpn.test"; };
+        remote.main = {
+          psk = { auth = "psk"; };
+          pubkey = { auth = "pubkey"; cacerts = [ "${pki}/ca.pem" ]; };
+          eap = { auth = "eap-mschapv2"; };
+        }.${client.auth} // { id = name; };
         # Exchanges of the VPNK's own, under way when it hands the SA over.
         dpd_delay = "2s";
-        children.${name} = { local_ts = [ "::/0" "0.0.0.0/0" ]; updown = "${updown}"; };
+        children.${name} = {
+          local_ts = [ "::/0" "0.0.0.0/0" ];
+          updown = "${updown}";
+          # Extended sequence numbers only if the client asks for nothing else.
+          esp_proposals = [ "default" "aes128gcm16-esn" ];
+        };
       }) clients;
       pools = lib.concatMapAttrs (name: client: {
         "${name}-v6".addrs = "${client.vip.v6}/128";
         "${name}-v4".addrs = "${client.vip.v4}/32";
       }) clients;
-      secrets.ike = lib.mapAttrs (name: _: psk name) clients;
+      secrets.ike = lib.mapAttrs (name: _: psk name) (lib.filterAttrs (_: client: client.auth == "psk") clients);
+      secrets.eap = lib.mapAttrs (name: _: { id.main = name; secret = "move"; })
+        (lib.filterAttrs (_: client: client.auth == "eap") clients);
     };
   };
 

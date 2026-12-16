@@ -1,144 +1,3 @@
-import ipaddress
-import json
-import re
-import struct
-import time
-
-clients = (client1, client2, client3, client4)
-vpnks = (vpnk1, vpnk2, vpnk3)
-clients_map = "/sys/fs/bpf/steer_clients"
-sas_map = "/sys/fs/bpf/steer_sas"
-buckets_map = "/sys/fs/bpf/steer_buckets"
-sas = "swanctl --list-sas --raw"
-spi = f"{sas} | grep -o -e 'initiator-spi=[0-9a-f]*' -e 'spi-in=[0-9a-f]*'"
-tcp = "ss -Htn state established '( sport = :5000 )' | awk '{print $4}'"
-
-# steer's maps hold IPv4 addresses as IPv4-mapped IPv6 ones.
-def mapped(addr):
-    ip = ipaddress.ip_address(addr)
-    return ipaddress.IPv6Address(f"::ffff:{ip}") if ip.version == 4 else ip
-
-def key(addr):
-    return " ".join(f"{byte:02x}" for byte in mapped(addr).packed)
-
-def key_of_spi(spi):
-    return " ".join(spi[i:i + 2] for i in range(0, len(spi), 2)) + " 00" * (8 - len(spi) // 2)
-
-# steer.c's bucket(), to tell where a new connection goes.
-def bucket(addr):
-    words = struct.unpack("<4I", mapped(addr).packed)
-    h = words[0] ^ words[1] ^ words[2] ^ words[3]
-    h ^= h >> 16
-    h = (h * 0x45D9F3B) & 0xFFFFFFFF
-    h ^= h >> 16
-    return h % 16
-
-def steer(client, vpnk):
-    if vpnk is vpnk1:
-        return f"bpftool map delete pinned {clients_map} key hex {key(address[client])}"
-    mark = 100 + int(vpnk.name[-1])
-    return f"bpftool map update pinned {clients_map} key hex {key(address[client])} value {mark} 0 0 0"
-
-def holds(client):
-    return f"{sas} | grep -qF '{vip[client]}'"
-
-def routed(vpnk, client):
-    n = vpnk.name[-1]
-    return (
-        f"ip -6 route show {vip[client]} | grep -qF 'via 2001:db8:3::1{n} '"
-        f" && ip -4 route show {vip4[client]} | grep -qF 'via 10.0.3.1{n} '"
-    )
-
-def connected(vpnk, client):
-    vpnk.wait_until_succeeds(holds(client))
-    client.wait_until_succeeds(
-        f"test $({sas} | grep -c state=ESTABLISHED) = 1"
-        f" && {sas} | grep -F 'local-vips=[' | grep -F '{vip[client]}' | grep -qF '{vip4[client]}'"
-    )
-    intern.wait_until_succeeds(routed(vpnk, client))
-    client.succeed(f"ping -c 1 -W 2 -I {vip4[client]} 10.0.3.1")
-
-def connects(vpnk, client):
-    connected(vpnk, client)
-    # A new SA takes the VPNK's own range of inbound ESP SPIs, 0xn0000000 to 0xnfffffff.
-    vpnk.succeed(f"{sas} | grep -F '{vip[client]}' | grep -q 'spi-in={vpnk.name[-1]}'")
-
-def steered(vpnk, client):
-    outbound = client.succeed(f"{sas} | grep -o 'spi-out=[0-9a-f]*'").strip().removeprefix("spi-out=")
-    mark = 100 + int(vpnk.name[-1])
-    return f"""bpftool -j map lookup pinned {sas_map} key hex {key_of_spi(outbound)} | grep -qF '"value":["0x{mark:x}",'"""
-
-def ping(client, count):
-    # A count rather than a kill, so that ping waits for the replies still under way. -I: after an address change,
-    # charon's route in table 220 no longer names the client's address as its source.
-    client.execute(f"ping -n -i 0.01 -c {count} -W 1 -I {vip[client]} 2001:db8:3::1 >/tmp/ping 2>&1 &")
-
-def lost(client):
-    client.wait_until_succeeds("grep -q 'packets transmitted' /tmp/ping")
-    summary = re.search(r"(\d+) packets transmitted, (\d+) received", client.succeed("cat /tmp/ping"))
-    assert summary, "ping printed no summary"
-    sent, answered = map(int, summary.groups())
-    print(f"{client.name}: {sent - answered} of {sent} pings lost, one every 10 ms")
-    return sent - answered
-
-def move(old, new, client):
-    ours = client.succeed(f"{sas} | grep -o -e 'spi-in=[0-9a-f]*' -e 'spi-out=[0-9a-f]*' | cut -d= -f2").split()
-    old.succeed(f"handover move {client.name} '[2001:db8:3::1{new.name[-1]}]:4712'")
-    connected(new, client)
-    old.fail(holds(client))
-    # Nothing of the client left at old: no ESP SA, no policy, no route.
-    old.fail("ip xfrm state | grep" + "".join(f" -e 'spi 0x{spi}'" for spi in ours))
-    old.fail(f"ip xfrm policy | grep -F -e '{vip[client]}/' -e '{vip4[client]}/'")
-    old.fail(f"ip route show table 100 | grep -F -e '{vip[client]} ' -e '{vip4[client]} '")
-
-def holders(client):
-    return [vpnk for vpnk in vpnks if vpnk.execute(holds(client))[0] == 0]
-
-def carries_on():
-    before = int(intern.succeed("stat -c %s /tmp/rx"))
-    intern.wait_until_succeeds(f"test $(stat -c %s /tmp/rx) -gt {before}")
-    assert intern.succeed(tcp) == connection, "client1's TCP connection did not survive"
-
-def readdress(machine, link, old, new):
-    # Else deleting the old IPv4 address takes the new one, in the same subnet and so secondary, along.
-    machine.succeed(f"sysctl -w net.ipv4.conf.{link}.promote_secondaries=1")
-    length = 64 if ":" in new else 24
-    nodad = " nodad" if ":" in new else ""
-    machine.succeed(f"ip addr add {new}/{length} dev {link}{nodad}")
-    machine.succeed(f"ip addr del {old}/{length} dev {link}")
-
-start_all()
-
-with subtest("bgp"):
-    for vpnk in vpnks:
-        for session in (vpnk.name, f"{vpnk.name}_v4"):
-            intern.wait_until_succeeds(f"birdc show protocols {session} | grep -q Established")
-
-with subtest("connect"):
-    for machine in (vpnk1, *clients):
-        machine.wait_for_unit("strongswan-swanctl.service")
-    router.wait_for_unit("steer.service")
-    for client in clients:
-        client.wait_until_succeeds(f"ping -c 1 -W 1 {service[outer[client]]}")
-        client.succeed("swanctl --initiate --child vpn")
-        connects(vpnk1, client)
-    # Through its tunnel a client reaches the VPNKs' inside addresses, but not handover there.
-    client1.fail("socat -u /dev/null 'TCP6:[2001:db8:3::11]:4712,connect-timeout=2'")
-
-with subtest("tcp"):
-    intern.execute("socat -u TCP6-LISTEN:5000 CREATE:/tmp/rx >/dev/null 2>&1 &")
-    intern.wait_until_succeeds("ss -Hltn '( sport = :5000 )' | grep -q .")
-    client1.execute(
-        "socat -u SYSTEM:'while true; do date +%s.%N; sleep 0.05; done' TCP6:[2001:db8:3::1]:5000 >/dev/null 2>&1 &"
-    )
-    intern.wait_until_succeeds(f"{tcp} | grep -qF '[{vip[client1]}]'")
-    connection = intern.succeed(tcp)
-
-def unchanged(before):
-    for client, ids in before.items():
-        assert lost(client) == 0, f"{client.name} lost pings"
-        assert client.succeed(spi) == ids, f"{client.name}'s SA changed"
-
 for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
     with subtest(f"{old.name}-{new.name}"):
         # client1 over IPv6 and client4 over IPv4 keep their SAs; client2 at vpnk1 notices nothing. Their next
@@ -170,21 +29,6 @@ with subtest("refused"):
     vpnk1.succeed(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
     unchanged(before)
 
-def together(moves):
-    # Each handover in a unit of its own, all started at the same time.
-    when = int(vpnk1.succeed("date +%s%N")) + 2_000_000_000
-    for old, client, new in moves:
-        old.succeed(
-            f"rm -f /tmp/move-{client.name}; systemd-run --collect -E PATH=$PATH sh -c 'while [ $(date +%s%N) -lt {when} ]; do :; done;"
-            f" handover move {client.name} [2001:db8:3::1{new.name[-1]}]:4712;"
-            f" echo $? > /tmp/move-{client.name}'"
-        )
-    for old, client, new in moves:
-        old.wait_until_succeeds(f"test -s /tmp/move-{client.name}", timeout=60)
-        old.succeed(f"test $(cat /tmp/move-{client.name}) = 0")
-        connected(new, client)
-        assert holders(client) == [new], f"{client.name} is at {[vpnk.name for vpnk in holders(client)]}"
-
 with subtest("concurrent"):
     # vpnk1 hands client1 and client4 over at once. Then, over inside links slowed to 300 ms, vpnk2 hands client1 to
     # vpnk1 while vpnk1 hands client4 to vpnk2: neither waits for the other, and no SA ends up active twice.
@@ -205,15 +49,6 @@ with subtest("concurrent"):
         vpnk.succeed("tc qdisc del dev inside root")
     move(vpnk2, vpnk1, client4)
     unchanged(before)
-
-xfrm_errors = (
-    "XfrmInStateSeqError", "XfrmInNoStates", "XfrmInTmplMismatch", "XfrmInNoPols", "XfrmOutNoStates", "XfrmOutPolDead",
-    "XfrmOutPolBlock", "XfrmOutBundleGenError",
-)
-
-def xfrm(machine):
-    stat = dict(line.split() for line in machine.succeed("cat /proc/net/xfrm_stat").splitlines())
-    return {key: int(stat[key]) for key in xfrm_errors}
 
 with subtest("load"):
     # 5 Mbit/s of UDP each way, into client1 and out of client4, while both go round the VPNKs: no datagram lost, no
@@ -265,21 +100,6 @@ with subtest("reorder"):
     assert result["lost_packets"] == 0, "datagrams lost"
     move(vpnk2, vpnk1, client1)
 
-def slow(vpnk, port, delay):
-    vpnk.succeed(
-        f"tc qdisc add dev inside root handle 1: prio && tc qdisc add dev inside parent 1:3 handle 30: netem delay {delay}"
-        + "".join(
-            f" && tc filter add dev inside parent 1: protocol {protocol} u32 match {family} {way} {port} 0xffff flowid 1:3"
-            for protocol, family in (("ipv6", "ip6"), ("ip", "ip"))
-            for way in ("sport", "dport")
-        )
-    )
-
-def unslow(vpnk, wait):
-    vpnk.succeed("tc qdisc change dev inside parent 1:3 handle 30: netem delay 0ms")
-    time.sleep(wait)
-    vpnk.succeed("tc qdisc del dev inside root")
-
 with subtest("slow-bgp"):
     # vpnk1's BGP messages take 3 s to intern, which prefers vpnk1 until it withdraws: vpnk1 keeps sending client1's
     # traffic on to vpnk2 until none has come for 2 s.
@@ -291,15 +111,6 @@ with subtest("slow-bgp"):
     unchanged(before)
     unslow(vpnk1, 4)
     move(vpnk2, vpnk1, client1)
-
-def moved(old, new, movers, others=()):
-    before = {client: client.succeed(spi) for client in (*movers, *others)}
-    for client in before:
-        ping(client, 600)
-    time.sleep(1)
-    for client in movers:
-        move(old, new, client)
-    unchanged(before)
 
 with subtest("roam"):
     # client1 and client4, at vpnk3, change to addresses steer's maps do not hold. steer knows their SAs by the SPIs
@@ -321,17 +132,6 @@ with subtest("roam"):
     moved(vpnk3, vpnk2, (client1, client4))
     unslow(vpnk3, 1)
     carries_on()
-
-def rekey(sa, field):
-    for client in (client1, client4):
-        ping(client, 500)
-    time.sleep(1)
-    for client in (client1, client4):
-        before = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
-        client.succeed(f"swanctl --rekey {sa}")
-        client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{before}'")
-    for client in (client1, client4):
-        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
 
 with subtest("rekey"):
     # New SPIs travel encrypted: the router learns them from spis only. Between the rekeys of the IKE and the CHILD
@@ -439,17 +239,13 @@ with subtest("nat-address"):
     for client in (client2, client3):
         ping(client, 500)
     time.sleep(1)
-    readdress(nat, "outside", nat_address, "10.0.1.53")
+    readdress(nat, "outside", nat_address["v4"], "10.0.1.53")
     for vpnk, client in ((vpnk1, client2), (vpnk3, client3)):
         vpnk.wait_until_succeeds(f"{sas} | grep -F '{vip[client]}' | grep -qF 'remote-host=10.0.1.53 '")
         assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
     # vpnk3 hands client3 over to vpnk1, which sends to the NAT's new address too.
     moved(vpnk3, vpnk1, (client3,))
     vpnk1.succeed(f"{sas} | grep -F '{vip[client3]}' | grep -qF 'remote-host=10.0.1.53 '")
-
-def fill(marks):
-    for i, mark in enumerate(marks):
-        router.succeed(f"bpftool map update pinned {buckets_map} key {i} 0 0 0 value {mark} 0 0 0")
 
 with subtest("spread"):
     # New connections go by a hash of the sender's address: client1's and client4's own, the NAT's for client2 and
@@ -478,11 +274,6 @@ def drain(old, into):
     unchanged(before)
     old.fail(f"{sas} | grep -q state=")
     return moved
-
-def ping_all(count=1000):
-    for client in clients:
-        ping(client, count)
-    time.sleep(1)
 
 with subtest("drain"):
     assert drain(vpnk1, vpnk2), "vpnk1 held no client"
