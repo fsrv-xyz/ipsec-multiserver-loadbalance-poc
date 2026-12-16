@@ -224,13 +224,16 @@ with subtest("load"):
     for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
         for client in (client1, client4):
             move(old, new, client)
+    lost_datagrams = {}
     for client, direction in ((client1, "down"), (client4, "up")):
         client.wait_until_succeeds(f"grep -q '\"end\"' /tmp/{direction}.json", timeout=90)
         result = json.loads(client.succeed(f"cat /tmp/{direction}.json"))["end"]["sum"]
         print(f"{client.name}: {result['lost_packets']} of {result['packets']} datagrams lost")
-        assert result["lost_packets"] == 0, f"{client.name} lost datagrams"
-    for machine in watched:
-        assert xfrm(machine) == before[machine], f"{machine.name}: {before[machine]}, then {xfrm(machine)}"
+        lost_datagrams[client] = result["lost_packets"]
+    errors = {machine.name: {k: xfrm(machine)[k] - before[machine][k] for k in xfrm_errors} for machine in watched}
+    print(f"xfrm errors: {errors}")
+    assert all(not any(counts.values()) for counts in errors.values()), "packets dropped by IPsec"
+    assert not any(lost_datagrams.values()), "datagrams lost"
     carries_on()
 
 def moved(old, new, movers, others=()):
