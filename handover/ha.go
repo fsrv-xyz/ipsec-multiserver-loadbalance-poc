@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -24,6 +25,8 @@ const (
 const (
 	attrIKEID      = 1
 	attrRekeyID    = 2
+	attrLocalAddr  = 6
+	attrRemoteAddr = 7
 	attrInboundSPI = 29
 )
 
@@ -35,6 +38,7 @@ type message struct {
 	typ        byte
 	ike, rekey ikeID
 	spi        uint32
+	moved      bool
 }
 
 func parse(raw []byte) (message, error) {
@@ -42,8 +46,10 @@ func parse(raw []byte) (message, error) {
 		return message{}, fmt.Errorf("not an ha message of version %d", haVersion)
 	}
 	m := message{raw: raw, typ: raw[1]}
+	var attrs []byte
 	for b := raw[2:]; len(b) > 0; {
 		attr := b[0]
+		attrs = append(attrs, attr)
 		b = b[1:]
 		n, err := size(attr, b)
 		if err != nil {
@@ -63,6 +69,8 @@ func parse(raw []byte) (message, error) {
 		}
 		b = b[n:]
 	}
+	// What the ha plugin, as patched, sends when the client moved.
+	m.moved = m.typ == ikeUpdate && bytes.Equal(attrs, []byte{attrIKEID, attrLocalAddr, attrRemoteAddr})
 	return m, nil
 }
 
@@ -150,7 +158,13 @@ func (s *store) add(m message) {
 		}
 		l.current = m.ike
 		s.sas[m.ike] = l
-	case ikeUpdate, childAdd:
+	case ikeUpdate:
+		// Only the last move counts: the target waits until it has the client where the source has it, which a move
+		// away and back again still to come would pass early.
+		if m.moved && l != nil {
+			l.messages = slices.DeleteFunc(l.messages, func(o message) bool { return o.moved })
+		}
+	case childAdd:
 	case ikeMidInitiator, ikeMidResponder:
 		if l != nil {
 			l.messages = slices.DeleteFunc(l.messages, func(o message) bool { return o.typ == m.typ && o.ike == m.ike })

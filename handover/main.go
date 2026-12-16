@@ -59,6 +59,7 @@ type transfer struct {
 	Inbound  []uint32
 	Messages [][]byte
 	Replay   map[uint32]netlink.XfrmReplayState
+	Remote   string
 }
 
 type reply struct {
@@ -284,7 +285,7 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 }
 
 func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
-	sa, err := d.wait(sa.name, sa.id, "PASSIVE", nil, time.Second)
+	sa, err := d.wait(sa.name, sa.id, "PASSIVE", nil, "", time.Second)
 	if err != nil {
 		return transfer{}, err
 	}
@@ -306,7 +307,7 @@ func (d *daemon) snapshot(sa ikeSA) (transfer, error) {
 		r.OSeq += seqMargin
 		replay[spi] = r
 	}
-	return transfer{Name: sa.name, IKE: sa.id, Inbound: sa.in, Messages: messages, Replay: replay}, nil
+	return transfer{Name: sa.name, IKE: sa.id, Inbound: sa.in, Messages: messages, Replay: replay, Remote: sa.remote}, nil
 }
 
 func (d *daemon) activate(sa ikeSA) error {
@@ -391,7 +392,9 @@ func (d *daemon) recreate(t transfer) (ikeSA, error) {
 			return ikeSA{}, err
 		}
 	}
-	sa, err := d.wait(t.Name, t.IKE, "PASSIVE", t.Inbound, 5*time.Second)
+	// With the client where the source has it, charon has moved the CHILD SAs there too: moving an SA gives it the
+	// sequence numbers it had, which may predate setReplays.
+	sa, err := d.wait(t.Name, t.IKE, "PASSIVE", t.Inbound, t.Remote, 5*time.Second)
 	if err == nil {
 		err = setReplays(t.Replay)
 	}
@@ -420,6 +423,8 @@ type ikeSA struct {
 	id               ikeID
 	in, out          []uint32
 	vips             []net.IP
+	// The client's address and port.
+	remote string
 	// A CHILD SA being set up, rekeyed or deleted.
 	busy bool
 }
@@ -445,7 +450,7 @@ func (d *daemon) tell(sa ikeSA, op string, done func() bool) error {
 // await tells charon the command for the IKE SA and waits for the state it leads to.
 func (d *daemon) await(sa ikeSA, op, state string) error {
 	return d.tell(sa, op, func() bool {
-		_, err := d.wait(sa.name, sa.id, state, nil, time.Second)
+		_, err := d.wait(sa.name, sa.id, state, nil, "", time.Second)
 		return err == nil
 	})
 }
@@ -473,7 +478,9 @@ func (d *daemon) withdraw(sa ikeSA) error {
 	})
 }
 
-func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32, limit time.Duration) (ikeSA, error) {
+func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32, remote string, limit time.Duration) (
+	ikeSA, error,
+) {
 	for until := time.Now().Add(limit); ; time.Sleep(10 * time.Millisecond) {
 		sas, err := d.list(name)
 		if err != nil {
@@ -481,7 +488,8 @@ func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32, lim
 		}
 		for _, sa := range sas {
 			// inbound all among its CHILD SAs.
-			if sa.id == id && sa.state == state && len(spis(inbound, sa.in)) == len(spis(sa.in)) {
+			if sa.id == id && sa.state == state && len(spis(inbound, sa.in)) == len(spis(sa.in)) &&
+				(remote == "" || sa.remote == remote) {
 				return sa, nil
 			}
 		}
@@ -527,7 +535,12 @@ func (d *daemon) list(name string) ([]ikeSA, error) {
 			if !ok {
 				continue
 			}
-			sa := ikeSA{name: key, uid: str(ike, "uniqueid"), state: str(ike, "state")}
+			sa := ikeSA{
+				name:   key,
+				uid:    str(ike, "uniqueid"),
+				state:  str(ike, "state"),
+				remote: net.JoinHostPort(str(ike, "remote-host"), str(ike, "remote-port")),
+			}
 			spi, err := hex.DecodeString(str(ike, "initiator-spi") + str(ike, "responder-spi"))
 			if err != nil || len(spi) != len(sa.id) {
 				return nil, fmt.Errorf("IKE SA %s without SPIs", sa.uid)
