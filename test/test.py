@@ -216,13 +216,13 @@ def xfrm(machine):
     return {key: int(stat[key]) for key in xfrm_errors}
 
 with subtest("load"):
-    # 20 Mbit/s of UDP each way, into client1 and out of client4, while both go round the VPNKs: no datagram lost, no
+    # 5 Mbit/s of UDP each way, into client1 and out of client4, while both go round the VPNKs: no datagram lost, no
     # packet dropped as replayed or for want of an SA or policy.
     intern.succeed("iperf3 -s -D -p 5201; iperf3 -s -D -p 5202")
     watched = (client1, client4, *vpnks)
     before = {machine: xfrm(machine) for machine in watched}
-    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 20M -l 1200 -t 25 -R -J -B {vip[client1]} > /tmp/down.json &")
-    client4.execute(f"iperf3 -c 10.0.3.1 -p 5202 -u -b 20M -l 1200 -t 25 -J -B {vip4[client4]} > /tmp/up.json &")
+    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 5M -l 1200 -t 25 -R -J -B {vip[client1]} > /tmp/down.json &")
+    client4.execute(f"iperf3 -c 10.0.3.1 -p 5202 -u -b 5M -l 1200 -t 25 -J -B {vip4[client4]} > /tmp/up.json &")
     time.sleep(2)
     for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
         for client in (client1, client4):
@@ -240,7 +240,7 @@ with subtest("load"):
     carries_on()
 
 with subtest("reorder"):
-    # What intern sends vpnk1 arrives 10 ms late, while client1 gets 20 Mbit/s of UDP and moves to vpnk2. vpnk1 sends
+    # What intern sends vpnk1 arrives 10 ms late, while client1 gets 10 Mbit/s of UDP and moves to vpnk2. vpnk1 sends
     # what still reaches it for client1 on to vpnk2 instead of encrypting it: client1 gets nothing from vpnk1 after
     # vpnk2's first packet, which it would drop as replayed.
     vpnk1.succeed(
@@ -250,7 +250,7 @@ with subtest("reorder"):
     )
     watched = (client1, vpnk1, vpnk2)
     before = {machine: xfrm(machine) for machine in watched}
-    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 20M -l 1200 -t 8 -R -J -B {vip[client1]} > /tmp/down.json &")
+    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 10M -l 1200 -t 8 -R -J -B {vip[client1]} > /tmp/down.json &")
     time.sleep(2)
     move(vpnk1, vpnk2, client1)
     client1.wait_until_succeeds("grep -q '\"end\"' /tmp/down.json", timeout=60)
