@@ -76,13 +76,13 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   for it, while its CHILD SAs keep carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to
   the target's `handover` over TCP. The target's charon recreates the SAs from the record, passive, and `handover`
   sets their sequence numbers (`XFRM_MSG_NEWAE`). Once the target is ready, the source sends what reaches it for the
-  client on to the target, unencrypted over the inside link: it deletes its outbound policies for the client's
-  addresses and routes them to the target in table 210, which a rule looks up before charon's table 220. Then it
+  client on to the target, unencrypted over the inside link: outbound policies of its own let the client's addresses
+  pass ahead of charon's, and routes in table 210, which a rule looks up before charon's table 220, lead them to the
+  target. charon's policies stay: a packet that found one deleted under it would be lost. Then it
   commits, and only then does the target activate the SAs: updown writes the client's routes, BIRD announces them,
   `spis` reports the SPIs and the router sends the client's packets to the target. Without the commit, the target
-  deletes its copy and the source restores its policies and activates its own again. The source then takes its
-  routes down, waits 2 s for intern to follow, deletes its passive copy, which sends the client nothing, and the
-  route to the target.
+  deletes its copy and the source drops the detour and activates its own again. The source then takes its routes
+  down, waits 2 s for intern to follow, deletes its passive copy, which sends the client nothing, and the detour.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
   sends as replayed. The target counts on from 2^20 above the source, past whatever the source still encrypts. A
   packet of the source that reached the client after one of the target would fall below the client's replay window;

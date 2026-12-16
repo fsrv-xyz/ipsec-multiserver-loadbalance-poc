@@ -33,69 +33,48 @@ func detourRules() error {
 }
 
 // A detour sends what reaches the source for the client's addresses on to the target, unencrypted over the inside
-// link: the target encrypts it after all the source had encrypted before, which the client then gets first.
+// link: the target encrypts it after all the source had encrypted before, which the client then gets first. Policies
+// that let it pass, ahead of charon's, leave those in place, as a packet that found one deleted under it would be lost.
 type detour struct {
 	routes   []netlink.Route
-	policies []netlink.XfrmPolicy
+	bypasses []netlink.XfrmPolicy
 }
 
 func reroute(vips []net.IP, target net.IP) (*detour, error) {
 	d := &detour{}
 	for _, vip := range vips {
 		r := netlink.Route{Table: detours, Gw: target}
+		from := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 		switch {
 		case vip.To4() == nil:
 			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(128, 128)}
 		case target.To4() != nil:
 			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
+			from = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 		default:
 			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
 			r.Gw, r.Via = nil, &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: target}
+			from = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 		}
 		if err := netlink.RouteReplace(&r); err != nil {
-			d.undo()
+			d.clear()
 			return nil, fmt.Errorf("routing %s to %s: %w", vip, target, err)
 		}
 		d.routes = append(d.routes, r)
-	}
-	policies, err := netlink.XfrmPolicyList(netlink.FAMILY_ALL)
-	if err != nil {
-		d.undo()
-		return nil, err
-	}
-	for _, p := range policies {
-		if p.Dir != netlink.XFRM_DIR_OUT || p.Dst == nil || !hosts(vips, p.Dst) {
-			continue
+		bypass := netlink.XfrmPolicy{Src: from, Dst: r.Dst, Dir: netlink.XFRM_DIR_OUT, Priority: 1, Action: netlink.XFRM_POLICY_ALLOW}
+		if err := netlink.XfrmPolicyUpdate(&bypass); err != nil {
+			d.clear()
+			return nil, fmt.Errorf("letting %s pass: %w", vip, err)
 		}
-		if err := netlink.XfrmPolicyDel(&p); err != nil {
-			d.undo()
-			return nil, fmt.Errorf("deleting the policy to %s: %w", p.Dst, err)
-		}
-		d.policies = append(d.policies, p)
+		d.bypasses = append(d.bypasses, bypass)
 	}
 	return d, nil
 }
 
-func hosts(vips []net.IP, n *net.IPNet) bool {
-	ones, bits := n.Mask.Size()
-	for _, vip := range vips {
-		if ones == bits && n.IP.Equal(vip) {
-			return true
-		}
-	}
-	return false
-}
-
-// undo gives charon back the policies it installed.
-func (d *detour) undo() {
-	for _, p := range d.policies {
-		p.Index = 0
-		netlink.XfrmPolicyAdd(&p)
-	}
-	d.clear()
-}
-
 func (d *detour) clear() {
+	for _, p := range d.bypasses {
+		netlink.XfrmPolicyDel(&p)
+	}
 	for _, r := range d.routes {
 		netlink.RouteDel(&r)
 	}
