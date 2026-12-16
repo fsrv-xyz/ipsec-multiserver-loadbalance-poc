@@ -236,6 +236,32 @@ with subtest("load"):
     assert not any(lost_datagrams.values()), "datagrams lost"
     carries_on()
 
+with subtest("reorder"):
+    # What intern sends vpnk1 arrives 10 ms late, while client1 gets 20 Mbit/s of UDP and moves to vpnk2. vpnk1 sends
+    # what still reaches it for client1 on to vpnk2 instead of encrypting it: client1 gets nothing from vpnk1 after
+    # vpnk2's first packet, which it would drop as replayed.
+    vpnk1.succeed(
+        "ip link add ifb0 type ifb && ip link set ifb0 up && tc qdisc add dev inside handle ffff: ingress"
+        " && tc filter add dev inside parent ffff: matchall action mirred egress redirect dev ifb0"
+        " && tc qdisc add dev ifb0 root netem delay 10ms"
+    )
+    watched = (client1, vpnk1, vpnk2)
+    before = {machine: xfrm(machine) for machine in watched}
+    client1.execute(f"iperf3 -c 2001:db8:3::1 -p 5201 -u -b 20M -l 1200 -t 8 -R -J -B {vip[client1]} > /tmp/down.json &")
+    time.sleep(2)
+    move(vpnk1, vpnk2, client1)
+    client1.wait_until_succeeds("grep -q '\"end\"' /tmp/down.json", timeout=60)
+    result = json.loads(client1.succeed("cat /tmp/down.json"))["end"]["sum"]
+    print(f"client1: {result['lost_packets']} of {result['packets']} datagrams lost")
+    errors = {machine.name: {k: xfrm(machine)[k] - before[machine][k] for k in xfrm_errors} for machine in watched}
+    print(f"xfrm errors: {errors}")
+    vpnk1.succeed("tc qdisc change dev ifb0 root netem delay 0ms")
+    time.sleep(1)
+    vpnk1.succeed("tc qdisc del dev inside ingress && ip link del ifb0")
+    assert all(not any(counts.values()) for counts in errors.values()), "packets dropped by IPsec"
+    assert result["lost_packets"] == 0, "datagrams lost"
+    move(vpnk2, vpnk1, client1)
+
 def moved(old, new, movers, others=()):
     before = {client: client.succeed(spi) for client in (*movers, *others)}
     for client in before:

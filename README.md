@@ -72,16 +72,21 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   (`handover/main.go`) takes them on 127.0.0.2 and keeps them per IKE SA, with those of the IKE SAs it rekeyed, as its
   CHILD SAs may stem from their keys. They stay on the VPNK until a move, and go to its target only.
 - **The move.** The source waits while a CHILD SA is being set up or rekeyed, up to 10 s; one replaced in a rekey,
-  kept 5 s for what is still under way, stays behind. It makes the IKE SA passive: charon no longer answers or sends for it, while its CHILD SAs keep
-  carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to the target's `handover` over TCP.
-  The target's charon recreates the SAs from the record, passive, and `handover` sets their sequence numbers
-  (`XFRM_MSG_NEWAE`). Only once the source commits does the target activate them: updown writes the client's routes,
-  BIRD announces them, `spis` reports the SPIs and the router sends the client's packets to the target. Without the
-  commit, the target deletes its copy and the source activates its own again. The source then takes its routes down,
-  waits 2 s for intern to follow, and deletes its passive copy, which sends the client nothing.
+  kept 5 s for what is still under way, stays behind. It makes the IKE SA passive: charon no longer answers or sends
+  for it, while its CHILD SAs keep carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to
+  the target's `handover` over TCP. The target's charon recreates the SAs from the record, passive, and `handover`
+  sets their sequence numbers (`XFRM_MSG_NEWAE`). Once the target is ready, the source sends what reaches it for the
+  client on to the target, unencrypted over the inside link: it deletes its outbound policies for the client's
+  addresses and routes them to the target in table 210, which a rule looks up before charon's table 220. Then it
+  commits, and only then does the target activate the SAs: updown writes the client's routes, BIRD announces them,
+  `spis` reports the SPIs and the router sends the client's packets to the target. Without the commit, the target
+  deletes its copy and the source restores its policies and activates its own again. The source then takes its
+  routes down, waits 2 s for intern to follow, deletes its passive copy, which sends the client nothing, and the
+  route to the target.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
-  sends as replayed. The target counts on from 2^20 above the source, for what the source still encrypts until
-  intern's route moves.
+  sends as replayed. The target counts on from 2^20 above the source, past whatever the source still encrypts. A
+  packet of the source that reached the client after one of the target would fall below the client's replay window;
+  with the detour, everything the source encrypted left before anything that the target encrypts reached the source.
 - **The patch** (`handover/strongswan.patch`) adds commands for one IKE SA, by its unique ID, to the plugin's control
   FIFO, `/var/run/charon.ha`: `p` makes it passive, `a` makes it active, its CHILD SAs moved to its current addresses
   and reported up to updown and vici, `w` reports them down. The FIFO's own commands take or drop whole segments, all
@@ -159,6 +164,7 @@ client.
 | `refused` | vpnk1 hands client1 over to a port nobody listens on: the move fails, client1 stays at vpnk1, active, with the same SAs and no ping lost |
 | `concurrent` | vpnk1 hands client1 and client4 over at once; then, over inside links slowed to 300 ms, vpnk2 hands client1 to vpnk1 while vpnk1 hands client4 to vpnk2. Each ends up active at exactly one VPNK; no client lost a ping or changed its SAs |
 | `load` | 20 Mbit/s of UDP into client1 and out of client4 while both go round the VPNKs: no datagram lost, no packet dropped as replayed or without SA or policy on the clients or VPNKs |
+| `reorder` | what intern sends vpnk1 arrives 10 ms late, while client1 gets 20 Mbit/s of UDP and moves to vpnk2: no datagram lost, none dropped as replayed. Without the detour, 20 are |
 | `roam` | client1 and client4, handed over to vpnk3, change to addresses `steer_clients` does not hold, client1 over IPv6, client4 over IPv4. They stay at vpnk3 through the service address, losing at most 50 pings each. vpnk3 then hands them over to vpnk2 at the new addresses, no ping lost, SAs unchanged |
 | `rekey` | client1 and client4 rekey their IKE SA at vpnk2, which then hands them over to vpnk3, where they rekey their CHILD SA. Each rekey loses at most 50 pings, the handover none; client1's TCP connection carries on |
 | `vpnk-rekey` | vpnk3 rekeys client1's and client4's CHILD SAs and hands them over to vpnk2 at once, the replaced ones staying behind; vpnk2 rekeys their IKE and CHILD SAs and hands them over to vpnk3. Each rekey loses at most 50 pings, the handovers none |
@@ -214,6 +220,9 @@ deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs 
 - **The service addresses as the sources of the VPNK's default routes.** charon takes its own address for a path only
   as the route's source or on its outgoing link (`get_route` in `kernel_netlink_net.c`). Otherwise MOBIKE moves the
   SA to the VPNK's outside address, which `steer` does not cover.
+- **Routers on the inside link that ignore redirects.** The source sends the client's traffic back the way it came,
+  to the target, and redirects the sender there; a router that took that redirect would keep sending to the target
+  after the client moved on. intern here forwards, and so ignores them.
 - **Clients reach the VPNKs at the service addresses only.** The VPNKs advertise their other addresses to the client
   (MOBIKE `ADD_6_ADDR`, `ADD_4_ADDR`, the inside ones too). After an address change the client would otherwise reach
   the VPNK at its outside address, past `steer`. The router drops what clients send to the VPNKs' link.
@@ -228,9 +237,8 @@ deletes an SPI whatever mark it holds (`vpnk1-vpnk2`), no record of the IKE SAs 
   SAs on a VPNK.
 - **`handover` knows the SAs it saw begin.** After its restart, an SA from before is handed over only once the
   client has connected again.
-- **The source's last packets must reach the client before the target's first.** One that arrives later is below the
-  client's replay window and dropped. Under TCP that fills the link, about 430 Mbit/s here, the source's queue is
-  long: six handovers raised the download's retransmits from 1700 to 2356, the connection carrying on.
+- **The source's last packets must reach the client before the target's first.** The detour sees to it, unless a
+  queue toward the router on the source is so long that the target's packets, the longer way round, overtake it.
 - **A commit without an answer** leaves the SA passive at the source: it cannot tell whether the target took it.
 - **A CHILD rekey loses 1 to 4 pings unless the SA is at the VPNK that unknown SPIs go to** (by `steer_clients` or the
   bucket, vpnk1 while the buckets are empty): the client sends with the new SPI before `spis` has reported it.
