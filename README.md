@@ -88,11 +88,12 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   routes, BIRD announces them, `spis` reports the SPIs and the router sends the client's packets to the target.
   Without the commit, the target deletes its copy, and the source drops the detour and takes its own back, without
   reporting it up again and counting on past what the target may have sent through the detour. Without an answer to
-  the commit, the source asks the target on a new connection whether it has the SA active. If not, it never will: it
-  keeps its copy 2 s longer, for what the detour still sends it, and the source takes its own back. The target waits
-  for the commit longer than the source for the answer, so that the source asks first. After the handover, the source
-  takes its routes down, waits for intern to follow, deletes its passive copy, which sends the client nothing, and the
-  detour.
+  the commit within 10 s, the source asks the target on a new connection whether it activated the SA, which the target
+  remembers for as long as the source may ask, as it may have handed the SA on or rekeyed it since. If not, it never
+  will: it keeps its copy 2 s longer, for what the detour still sends it, and the source takes its own back. The
+  target waits for the commit longer than the source for the answer, so that the source asks first. After the
+  handover, the source takes its routes down, waits for intern to follow, deletes its passive copy, which sends the
+  client nothing, and the detour.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
   sends as replayed. The target counts on from 2^20 above the source, past whatever the source still encrypts. A
   packet of the source that reached the client after one of the target would fall below the client's replay window;
@@ -198,12 +199,13 @@ running libreswan:
 
 | Subtest | |
 |---|---|
-| `tcp-load` | TCP as fast as it goes, down to client1 and up from client4, through six handovers: both connections last, no packet dropped for want of an SA or policy |
+| `tcp-load` | TCP as fast as it goes, down to client1 and up from client4, through six handovers: both connections last, no packet dropped for want of an SA or policy, at most 100 as replayed |
 | `many` | vpnk1 hands all four strongSwan clients over at once, to vpnk2 and vpnk3, and they hand them back at once: no ping lost, SAs unchanged |
-| `libreswan` | client5, running libreswan, goes from vpnk1 to vpnk2, vpnk3 and back: no ping lost, SAs unchanged |
+| `libreswan` | client5, running libreswan, goes from vpnk1 to vpnk2, vpnk3 and back: no ping lost, SAs unchanged. vpnk1 then rekeys its CHILD and IKE SA with it |
 | `target-down` | vpnk3's charon is stopped: the handover fails, client1 stays at vpnk1, active, no ping lost |
 | `no-ready` | vpnk2 takes the transfer, but its answers never leave: vpnk1 gives up after 30 s and keeps client1, vpnk2 deletes its copy, no ping lost |
 | `lost-commit-answer` | vpnk2's answer to the commit is lost: vpnk1 asks vpnk2, which has client1 active, and finishes the handover, no ping lost |
+| `handed-on-before-asked` | vpnk2's answer to vpnk1's commit is lost, and vpnk2 hands client1 on to vpnk3 before vpnk1 asks: vpnk2 answers that it took client1, vpnk1 finishes, client1 is active at vpnk3 alone, no ping lost |
 | `lost-commit` | the commit never reaches vpnk3: vpnk3 deletes its copy after 30 s, vpnk2, asking, learns so and keeps client1, active, no ping lost |
 | `two-children` | client1 has a second CHILD SA, for intern's IPv6 address alone: both are handed over, no ping lost through either; the first carries on once the second goes |
 | `esn` | with a CHILD SA of extended sequence numbers, vpnk3 refuses to hand client1 over, and client1 stays, active, no ping lost |
@@ -281,9 +283,9 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   SAs on a VPNK.
 - **`handover` knows the SAs it saw begin.** After its restart, an SA from before is handed over only once the
   client has connected again.
-- **The source's last packets must reach the client before the target's first.** The detour sees to it, unless a
-  queue toward the router on the source is so long that the target's packets, the longer way round, overtake it. TCP
-  filling the link of a GitHub runner did so once: client1 dropped 32 packets as replayed in six handovers.
+- **The source's last packets must reach the client before the target's first.** The detour sees to it, unless a queue
+  toward the router on the source is so long that the target's packets, the longer way round, overtake it. With TCP
+  filling the link of a GitHub runner, client1 once dropped 32 packets as replayed in six handovers, presumably so.
 - **A commit the target answers to neither directly nor when asked** leaves the SA passive at the source: it cannot
   tell whether the target took it.
 - **A CHILD rekey loses 1 to 4 pings unless the SA is at the VPNK that unknown SPIs go to** (by `steer_clients` or the
@@ -306,7 +308,9 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   want of an SA on the client), with or without a handover before. Its new connection goes where `steer_clients` or
   the bucket sends it: elsewhere than the VPNK holding the SA, pings are lost until BGP has followed, about 1 s.
 - **Not tested:** clients other than strongSwan's and libreswan, such as those of Windows, macOS, iOS and Android,
-  which no NixOS VM runs. A handover between VPNKs of different versions of `handover`, of which there are none yet.
+  which no NixOS VM runs.
+- **Every VPNK needs the same version of `handover`.** A target from before the question after an unanswered commit
+  would take the question for a transfer of the SA it already has active, fail to recreate it and delete it.
 - **After an address change, strongSwan's client sends new connections outside the tunnel.** charon's route in table
   220 no longer names the tunnel address as its source, so they leave from the new underlay address. Sockets bound to
   the tunnel address, like the TCP connection, are not affected.
