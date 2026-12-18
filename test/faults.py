@@ -335,6 +335,31 @@ with subtest("soak"):
         vpnk.fail(f"{sas} | grep -q state=PASSIVE")
     client1.fail("journalctl -u strongswan-swanctl | grep -qi 'giving up'")
 
+with subtest("collision"):
+    # client1 and vpnk2 rekey client1's CHILD SA at the same time, client1's packets taking 200 ms so that the requests
+    # cross, and vpnk2 hands client1 over to vpnk3 right after: the handover waits for the rekeys to settle, and
+    # client1 ends up with one CHILD SA, at vpnk3.
+    since = {machine: machine.succeed("date +%s").strip() for machine in (client1, vpnk2)}
+    client1.succeed("tc qdisc add dev uplink root netem delay 200ms")
+    ping(client1, 1500)
+    time.sleep(1)
+    replaced = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").strip()
+    client1.execute("swanctl --rekey --child vpn >/dev/null 2>&1 &")
+    vpnk2.execute("swanctl --rekey --child client1 >/dev/null 2>&1 &")
+    vpnk2.succeed("handover move client1 '[2001:db8:3::13]:4712'")
+    client1.wait_until_succeeds(f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF '{replaced}'")
+    client1.wait_until_succeeds(f"test $({sas} | grep -o spi-in= | wc -l) = 1")
+    assert holders(client1) == [vpnk3], f"client1 is at {[vpnk.name for vpnk in holders(client1)]}"
+    assert lost(client1) <= 50, "client1 lost more than 500 ms"
+    client1.succeed("tc qdisc change dev uplink root netem delay 0ms")
+    time.sleep(1)
+    client1.succeed("tc qdisc del dev uplink root")
+    assert any(
+        machine.execute(f"journalctl -u strongswan-swanctl --since @{at} | grep -q 'CHILD_SA rekey collision'")[0] == 0
+        for machine, at in since.items()
+    ), "the rekeys did not collide"
+    move(vpnk3, vpnk2, client1)
+
 with subtest("source-crash"):
     # vpnk3 crashes after it handed client4 over to vpnk1, before it deleted its copy: client4 keeps its SAs at vpnk1.
     # vpnk3 holds no other client, whose SAs would be gone with it.
