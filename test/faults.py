@@ -307,8 +307,8 @@ with subtest("soak"):
         router.succeed(steer(client1, new))
         old = new
     client1.succeed("systemctl stop rekeys")
-    # A CHILD rekey away from the VPNK that new SPIs go to loses a few, see the README.
-    assert lost(client1) <= 100, "client1 lost more than 1 s"
+    # New SPIs reach the VPNK that chose them by their label, wherever steer_clients points: none lost in a local run.
+    assert lost(client1) <= 10, "client1 lost more than 100 ms"
     client1.wait_until_succeeds(f"test $({sas} | grep -c state=ESTABLISHED) = 1")
     assert holders(client1) == [vpnk2], f"client1 is at {[vpnk.name for vpnk in holders(client1)]}"
     for vpnk in vpnks:

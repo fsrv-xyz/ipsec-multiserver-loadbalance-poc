@@ -38,5 +38,9 @@ in
     };
   };
 
-  services.steer = { interface = "clients"; tables = [ 101 102 103 ]; };
+  services.steer = {
+    interface = "clients";
+    tables = [ 101 102 103 ];
+    labels = { "1" = 101; "2" = 102; "3" = 103; };
+  };
 }

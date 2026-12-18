@@ -50,12 +50,15 @@ in
   environment.etc."swanctl/private/vpn.test.pem".source = "${pki}/vpn.test.key";
   services.strongswan-swanctl = {
     enable = true;
-    # Its own range of inbound ESP SPIs, by which the router's map tells the VPNKs apart. strongSwan reads the bounds
-    # as signed 32-bit numbers and falls back to its default for larger ones, such as 0xc1000000.
+    # Its own range of inbound ESP SPIs, and a label in its IKE SPIs, by which the router's map tells the VPNKs apart.
+    # strongSwan reads the ESP bounds as signed 32-bit numbers and falls back to its default for larger ones, such as
+    # 0xc1000000.
     strongswan.extraConfig = ''
       charon {
         spi_min = 0x${toString n}0000000
         spi_max = 0x${toString n}fffffff
+        spi_mask = 0xf000000000000000
+        spi_label = 0x${toString n}000000000000000
       }
     '';
     # A connection and a pool of one address per family and client identity, the same on every VPNK: a pool hands out
