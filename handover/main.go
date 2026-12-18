@@ -465,7 +465,10 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 		return err
 	}
 	if t.Ask {
-		return d.locked(func() error { return d.holds(t) })
+		// No vici session: asks come in bulk, and connections closed before charon accepted them fill its backlog of 3.
+		d.Lock()
+		defer d.Unlock()
+		return d.holds(t)
 	}
 	var sa ikeSA
 	err := d.locked(func() (err error) {
