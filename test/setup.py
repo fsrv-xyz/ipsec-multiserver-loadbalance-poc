@@ -11,8 +11,15 @@ with subtest("connect"):
     router.wait_for_unit("steer.service")
     for client in clients:
         client.wait_until_succeeds(f"ping -c 1 -W 1 {service[outer[client]]}")
-        client.succeed("swanctl --initiate --child vpn")
+        if client in routed_clients:
+            # Its SA comes up with the first packet into its XFRM interface.
+            client.wait_until_succeeds(f"ping -c 1 -W 1 -I {vip4[client]} 10.0.3.1")
+        else:
+            client.succeed("swanctl --initiate --child vpn")
         connects(vpnk1, client)
+    # A route-based client's VPNK deletes its CHILD SA after 10 s without traffic.
+    for client in routed_clients:
+        client.succeed(f"systemd-run --collect --unit keepalive ping -i 1 -I {vip[client]} 2001:db8:3::1")
     # Through its tunnel a client reaches the VPNKs' inside addresses, but not handover there.
     client1.fail("socat -u /dev/null 'TCP6:[2001:db8:3::11]:4712,connect-timeout=2'")
 

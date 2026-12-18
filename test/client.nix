@@ -1,7 +1,11 @@
 # A client: IKEv2 to the service address over IPv6 or IPv4, all its traffic of both families through the tunnel, from
-# the addresses a VPNK assigns. On the router's link to the clients, or behind the NAT.
-{ name, lan, address, outer, auth, service, psk, pki, ike, esp, ... }:
+# the addresses a VPNK assigns. On the router's link to the clients, or behind the NAT. With load, it stands for that
+# many clients instead, each a connection of its own with an IPv6 address for intern's alone.
+{ name, lan, address, outer, auth, service, psk, pki, ike, esp, load, ... }:
 { lib, pkgs, ... }:
+let
+  loads = map (i: "load${toString i}") (lib.range 1 load);
+in
 {
   virtualisation.interfaces.uplink.vlan = lan;
   networking.interfaces.uplink = {
@@ -14,7 +18,16 @@
   environment.etc = lib.optionalAttrs (auth == "pubkey") { "swanctl/private/${name}.pem".source = "${pki}/${name}.key"; };
   services.strongswan-swanctl = {
     enable = true;
-    swanctl = {
+    swanctl = if load > 0 then {
+      connections = lib.genAttrs loads (id: {
+        remote_addrs = [ service.${outer} ];
+        vips = [ "::" ];
+        local.main = { auth = "psk"; inherit id; };
+        remote.main = { auth = "psk"; id = "vpn.test"; };
+        children.${id} = { remote_ts = [ "2001:db8:3::1/128" ]; } // esp;
+      } // ike);
+      secrets.ike = lib.genAttrs loads psk;
+    } else {
       connections.vpn = {
         remote_addrs = [ service.${outer} ];
         vips = [ "::" "0.0.0.0" ];

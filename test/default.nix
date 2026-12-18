@@ -8,13 +8,19 @@ let
   natAddress = { v6 = "2001:db8:1::50"; v4 = "10.0.1.50"; };
   # Behind the NAT on lan 5, else on the router's link to the clients, lan 1; outer is the family of the tunnel itself.
   # auth: psk, a key both hold; pubkey, certificates both ways; eap, the client by EAP-MSCHAPv2, the VPNK by its
-  # certificate.
-  client = { host, nat ? false, outer ? "v6", auth ? "psk", libreswan ? false }: rec {
-    inherit outer auth libreswan;
-    lan = if nat then 5 else 1;
-    address = { v6 = "2001:db8:${toString lan}::${toString host}"; v4 = "10.0.${toString lan}.${toString host}"; };
-    vip = { v6 = "2001:db8:100::${toString host}"; v4 = "10.100.0.${toString host}"; };
-  };
+  # certificate. route: route-based, as production's clients, with a network of its own, whose first addresses stand
+  # in for vip; mbb: whether it authenticates anew make-before-break. load: that many connections instead, load1 to
+  # load<n>, each with an address of its own.
+  client = { host, nat ? false, outer ? "v6", auth ? "psk", libreswan ? false, route ? false, mbb ? true, load ? 0 }:
+    rec {
+      inherit outer auth libreswan route mbb load;
+      lan = if nat then 5 else 1;
+      address = { v6 = "2001:db8:${toString lan}::${toString host}"; v4 = "10.0.${toString lan}.${toString host}"; };
+      vip = if route then { v6 = "2001:db8:200:${toString host}::1"; v4 = "10.200.${toString host}.1"; }
+        else { v6 = "2001:db8:100::${toString host}"; v4 = "10.100.0.${toString host}"; };
+      # What the VPNK holding the client announces to intern.
+      net = if route then { v6 = "2001:db8:200:${toString host}::/64"; v4 = "10.200.${toString host}.0/24"; } else vip;
+    };
   all = lib.mapAttrs (_: client) clients;
   psk = name: { id = { vpn = "vpn.test"; client = name; }; secret = "move"; };
   ike = lib.optionalAttrs prod { encap = true; proposals = [ "aes256-sha256-prfsha256-ecp256-ecp384" ]; };
@@ -32,6 +38,7 @@ let
   '';
   vpnk = n: import ./vpnk.nix { inherit n psk pki service prod ike esp; clients = all; };
   python = attr: "{${lib.concatMapAttrsStringSep ", " (name: client: ''${name}: "${attr client}"'') all}}";
+  tuple = pred: "(${lib.concatMapStrings (name: "${name}, ") (lib.attrNames (lib.filterAttrs (_: pred) all))})";
 in
 {
   inherit name;
@@ -45,7 +52,7 @@ in
   };
 
   nodes = lib.mapAttrs (name: client:
-    import (if client.libreswan then ./libreswan.nix else ./client.nix)
+    import (if client.libreswan then ./libreswan.nix else if client.route then ./routed.nix else ./client.nix)
       (client // { inherit name service psk pki prod ike esp; })
   ) all // {
     nat = import ./nat.nix { address = natAddress; };
@@ -58,12 +65,15 @@ in
 
   testScript = ''
     prod = ${if prod then "True" else "False"}
-    clients = (${lib.concatStringsSep ", " (lib.attrNames (lib.filterAttrs (_: client: !client.libreswan) all))},)
+    clients = ${tuple (client: !client.libreswan && client.load == 0)}
+    routed_clients = ${tuple (client: client.route)}
     service = {"v6": "${service.v6}", "v4": "${service.v4}"}
     nat_address = {"v6": "${natAddress.v6}", "v4": "${natAddress.v4}"}
     address = ${python (client: client.address.${client.outer})}
     outer = ${python (client: client.outer)}
     vip = ${python (client: client.vip.v6)}
     vip4 = ${python (client: client.vip.v4)}
+    net = ${python (client: client.net.v6)}
+    net4 = ${python (client: client.net.v4)}
   '' + lib.concatMapStrings builtins.readFile [ ./lib.py ./setup.py script ];
 }
