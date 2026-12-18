@@ -3,7 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 )
@@ -137,11 +142,86 @@ func size(attr byte, b []byte) (int, error) {
 type store struct {
 	sync.Mutex
 	sas map[ikeID]*lineage
+	// Where it keeps a file per lineage, for a restart of handover: the plugin never sends an SA's messages again.
+	dir string
 }
 
 type lineage struct {
 	current  ikeID
 	messages []message
+	file     string
+}
+
+// load takes up the lineages a handover before kept. The IKE SAs a lineage's current one rekeyed lead to it again,
+// which get ignores.
+func (s *store) load() error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		id, err := hex.DecodeString(e.Name())
+		if err != nil || len(id) != len(ikeID{}) {
+			continue
+		}
+		l := &lineage{file: filepath.Join(s.dir, e.Name())}
+		copy(l.current[:], id)
+		data, err := os.ReadFile(l.file)
+		if err != nil {
+			return err
+		}
+		var raw [][]byte
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return fmt.Errorf("%s: %w", l.file, err)
+		}
+		s.sas[l.current] = l
+		for _, r := range raw {
+			m, err := parse(r)
+			if err != nil {
+				return fmt.Errorf("%s: %w", l.file, err)
+			}
+			l.messages = append(l.messages, m)
+			if m.typ == ikeAdd {
+				s.sas[m.ike] = l
+			}
+		}
+	}
+	return nil
+}
+
+// write replaces the file: a kill while writing leaves the last whole one.
+func write(file string, data []byte) error {
+	if err := os.WriteFile(file+".new", data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(file+".new", file)
+}
+
+func (s *store) save(l *lineage) {
+	if s.dir == "" {
+		return
+	}
+	var raw [][]byte
+	for _, m := range l.messages {
+		raw = append(raw, m.raw)
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	file := filepath.Join(s.dir, hex.EncodeToString(l.current[:]))
+	if err := write(file, data); err != nil {
+		log.Print(err)
+		return
+	}
+	if l.file != "" && l.file != file {
+		os.Remove(l.file)
+	}
+	l.file = file
 }
 
 func (s *store) add(m message) {
@@ -172,6 +252,7 @@ func (s *store) add(m message) {
 	case childDelete:
 		if l != nil {
 			l.messages = slices.DeleteFunc(l.messages, func(o message) bool { return o.typ == childAdd && o.spi == m.spi })
+			s.save(l)
 		}
 		return
 	case ikeDelete:
@@ -187,6 +268,7 @@ func (s *store) add(m message) {
 		// shortcut: the messages of rekeyed IKE SAs stay until the client goes, a few per rekey; prune those no CHILD
 		// SA needs any more if clients stay connected for long.
 		l.messages = append(l.messages, m)
+		s.save(l)
 	}
 }
 
@@ -195,6 +277,9 @@ func (s *store) drop(l *lineage) {
 		if other == l {
 			delete(s.sas, id)
 		}
+	}
+	if l.file != "" {
+		os.Remove(l.file)
 	}
 }
 

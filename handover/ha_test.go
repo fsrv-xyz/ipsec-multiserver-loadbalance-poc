@@ -36,3 +36,43 @@ func TestOnlyTheLastMoveStays(t *testing.T) {
 		t.Fatalf("record %v, want %v", got, want)
 	}
 }
+
+func TestRecordSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	old, rekeyed := ikeID{1}, ikeID{2}
+	attr := func(typ byte, id ikeID) []byte { return append([]byte{typ, 0}, append(id[:], 0)...) }
+	records := [][]byte{
+		slices.Concat([]byte{haVersion, ikeAdd}, attr(attrIKEID, old)),
+		slices.Concat([]byte{haVersion, childAdd}, attr(attrIKEID, old), []byte{attrInboundSPI, 0, 0, 0, 7}),
+		slices.Concat([]byte{haVersion, ikeAdd}, attr(attrIKEID, rekeyed), attr(attrRekeyID, old)),
+		slices.Concat([]byte{haVersion, ikeDelete}, attr(attrIKEID, old)),
+	}
+	s := &store{sas: map[ikeID]*lineage{}, dir: dir}
+	inbound := map[uint32]bool{}
+	for _, raw := range records {
+		m, err := parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.add(m)
+		inbound[m.spi] = inbound[m.spi] || m.typ == childAdd
+	}
+	want, _ := s.get(rekeyed, inbound)
+
+	restarted := &store{sas: map[ikeID]*lineage{}, dir: dir}
+	if err := restarted.load(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := restarted.get(rekeyed, inbound); len(want) != 3 || !slices.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("record %v after the restart, want %v", got, want)
+	}
+	if got, _ := restarted.get(old, inbound); got != nil {
+		t.Fatalf("record %v of the rekeyed IKE SA", got)
+	}
+
+	restarted.remove(rekeyed)
+	again := &store{sas: map[ikeID]*lineage{}, dir: dir}
+	if err := again.load(); err != nil || len(again.sas) != 0 {
+		t.Fatalf("%d IKE SAs after the record went, %v", len(again.sas), err)
+	}
+}
