@@ -1,6 +1,6 @@
 # A client running libreswan instead of strongSwan: IKEv2 to the service address over IPv4, all its IPv4 traffic
 # through the tunnel, from the address a VPNK assigns.
-{ name, lan, address, service, ... }:
+{ name, lan, address, service, prod, ... }:
 { pkgs, ... }:
 {
   virtualisation.interfaces.uplink.vlan = lan;
@@ -24,6 +24,10 @@
       narrowing=yes
       dpddelay=2
       auto=start
+    '' + pkgs.lib.optionalString prod ''
+      encapsulation=yes
+      ike=aes256-sha2_256-dh19+dh20
+      esp=aes256-sha2_256-dh19+dh20
     '';
   };
   environment.etc."ipsec.d/vpn.secrets".text = ''

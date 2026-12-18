@@ -1,6 +1,7 @@
-# The nodes both tests share: clients, on the router's link or behind the NAT, the router, three VPNKs and intern. Every
+# The nodes all tests share: clients, on the router's link or behind the NAT, the router, three VPNKs and intern. Every
 # link, and every tunnel, carries IPv4 and IPv6. Unlike in the drawing, vpnk2 has a link to the router, as the others.
-{ name, script, clients }:
+# prod: production's settings, ESP in UDP always, no AEAD, a key exchange in every CHILD SA rekey.
+{ name, script, clients, prod ? false }:
 { lib, hostPkgs, ... }:
 let
   service = { v6 = "2001:db8:4::1"; v4 = "10.0.4.1"; };
@@ -16,6 +17,8 @@ let
   };
   all = lib.mapAttrs (_: client) clients;
   psk = name: { id = { vpn = "vpn.test"; client = name; }; secret = "move"; };
+  ike = lib.optionalAttrs prod { encap = true; proposals = [ "aes256-sha256-prfsha256-ecp256-ecp384" ]; };
+  esp = lib.optionalAttrs prod { esp_proposals = [ "aes256-sha256-ecp256-ecp384" ]; };
   pki = hostPkgs.runCommand "pki" { nativeBuildInputs = [ hostPkgs.strongswan ]; } ''
     mkdir $out
     export STRONGSWAN_CONF=$(mktemp)
@@ -27,7 +30,7 @@ let
         --outform pem > $out/$id.pem
     done
   '';
-  vpnk = n: import ./vpnk.nix { inherit n psk pki service; clients = all; };
+  vpnk = n: import ./vpnk.nix { inherit n psk pki service prod ike esp; clients = all; };
   python = attr: "{${lib.concatMapAttrsStringSep ", " (name: client: ''${name}: "${attr client}"'') all}}";
 in
 {
@@ -42,7 +45,8 @@ in
   };
 
   nodes = lib.mapAttrs (name: client:
-    import (if client.libreswan then ./libreswan.nix else ./client.nix) (client // { inherit name service psk pki; })
+    import (if client.libreswan then ./libreswan.nix else ./client.nix)
+      (client // { inherit name service psk pki prod ike esp; })
   ) all // {
     nat = import ./nat.nix { address = natAddress; };
     router = import ./router.nix { inherit service; };
@@ -53,6 +57,7 @@ in
   };
 
   testScript = ''
+    prod = ${if prod then "True" else "False"}
     clients = (${lib.concatStringsSep ", " (lib.attrNames (lib.filterAttrs (_: client: !client.libreswan) all))},)
     service = {"v6": "${service.v6}", "v4": "${service.v4}"}
     nat_address = {"v6": "${natAddress.v6}", "v4": "${natAddress.v4}"}
