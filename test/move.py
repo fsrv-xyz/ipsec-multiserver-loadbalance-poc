@@ -176,11 +176,11 @@ with subtest("lost-answer"):
     # once, vpnk2 gets client1's repeated DELETE: charon, patched, answers it again, though the answer is not handed
     # over. Otherwise client1 would repeat it until it gave up, its IKE SA blocked meanwhile.
     remote = vpnk3.succeed("swanctl --list-sas --ike client1 --raw | grep -o 'remote-host=[0-9a-f:]*'").strip().split("=")[1]
-    # INFORMATIONAL (37) answers (flag 0x20), behind the non-ESP marker's 4 zero bytes in UDP.
+    # INFORMATIONAL (37) answers (flag 0x20), behind the non-ESP marker's 4 zero bytes in UDP, which ESP in UDP lacks.
     vpnk3.succeed(
         "nft add table inet lose; nft add chain inet lose out '{ type filter hook output priority 0; }';"
-        f" nft add rule inet lose out ip6 daddr {remote} udp sport 4500 '@th,240,8 == 37' '@th,248,8 & 0x20 == 0x20'"
-        " counter drop"
+        f" nft add rule inet lose out ip6 daddr {remote} udp sport 4500 '@th,64,32 == 0' '@th,240,8 == 37'"
+        " '@th,248,8 & 0x20 == 0x20' counter drop"
     )
     ping(client1, 2500)
     time.sleep(1)
@@ -208,7 +208,7 @@ with subtest("forged"):
     header = "".join(f"\\x{byte}" for byte in re.findall("..", spis["initiator"] + spis["responder"] + "2e2025" + flags))
     router.succeed(
         "nft add table inet hold; nft add chain inet hold forward '{ type filter hook forward priority 0; }';"
-        f" nft add rule inet hold forward ip6 saddr {local} udp dport 4500 drop"
+        f" nft add rule inet hold forward ip6 saddr {local} udp dport 4500 '@th,64,32 == 0' drop"
     )
     ping(client1, 1500)
     time.sleep(1)
