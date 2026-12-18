@@ -1,6 +1,14 @@
 --- a/src/libcharon/plugins/ha/ha_ctl.c
 +++ b/src/libcharon/plugins/ha/ha_ctl.c
-@@ -88,13 +88,73 @@
+@@ -26,6 +26,7 @@
+ 
+ #include <threading/thread.h>
+ #include <processing/jobs/callback_job.h>
++#include <processing/jobs/inactivity_job.h>
+ 
+ #define HA_FIFO IPSEC_PIDDIR "/charon.ha"
+ 
+@@ -88,13 +89,104 @@
  }
  
  /**
@@ -20,9 +28,39 @@
 +}
 +
 +/**
++ * Schedule the inactivity timeout of each CHILD_SA of an IKE_SA, as
++ * child_create does for those it sets up
++ */
++static void schedule_inactivity(ike_sa_t *ike_sa)
++{
++	enumerator_t *enumerator;
++	child_sa_t *child_sa;
++	child_cfg_t *config;
++	uint32_t timeout;
++	bool close_ike;
++
++	close_ike = lib->settings->get_bool(lib->settings,
++								"%s.inactivity_close_ike", FALSE, lib->ns);
++	enumerator = ike_sa->create_child_sa_enumerator(ike_sa);
++	while (enumerator->enumerate(enumerator, &child_sa))
++	{
++		config = child_sa->get_config(child_sa);
++		timeout = config->get_inactivity(config);
++		if (timeout)
++		{
++			lib->scheduler->schedule_job(lib->scheduler, (job_t*)
++					inactivity_job_create(child_sa->get_unique_id(child_sa),
++										  timeout, close_ike), timeout);
++		}
++	}
++	enumerator->destroy(enumerator);
++}
++
++/**
 + * Hand a single IKE_SA over to another node: 'p' makes it passive, 'w' takes
 + * its CHILD_SAs down for the listeners while they stay installed, 'a' makes a
-+ * passive one active, its CHILD_SAs on the IKE_SA's current addresses and up,
++ * passive one active, its CHILD_SAs on the IKE_SA's current addresses, up
++ * and timed for inactivity,
 + * 'r' makes it active again where 'p' made it passive.
 + */
 +static void handover(char op, u_int id)
@@ -50,6 +88,7 @@
 +		ike_sa->update_hosts(ike_sa, NULL, NULL, UPDATE_HOSTS_FORCE_CHILDREN);
 +		ike_sa->set_state(ike_sa, IKE_ESTABLISHED);
 +		child_updown(ike_sa, TRUE);
++		schedule_inactivity(ike_sa);
 +	}
 +	else if (op == 'r' && state == IKE_PASSIVE)
 +	{
@@ -75,7 +114,7 @@
  	u_int segment;
  	struct stat sb;
  
-@@ -137,6 +197,12 @@
+@@ -137,6 +229,12 @@
  				case '*':
  					this->cache->resync(this->cache, segment);
  					break;
