@@ -92,6 +92,7 @@ with subtest("vpnk-reauth"):
 with subtest("inactivity"):
     # vpnk2 hands client4 over to vpnk3, and client4 sends nothing more: vpnk3 deletes the CHILD SA it took after 10 s
     # without traffic, before the first rekey at 27 s at the earliest. client4's next packet sets one up anew.
+    fresh(vpnk2, client4)
     client4.succeed("systemctl stop keepalive")
     steer_to(vpnk3, client4)
     child = field(client4, "spi-in")
