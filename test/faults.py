@@ -341,8 +341,13 @@ with subtest("collision"):
     ping(client1, 1500)
     time.sleep(1)
     replaced = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").strip()
-    client1.execute("swanctl --rekey --child vpn >/dev/null 2>&1 &")
-    vpnk2.execute("swanctl --rekey --child client1 >/dev/null 2>&1 &")
+    # swanctl returns once charon queued the rekey: vpnk2 sends its request while client1's is under way, and hands
+    # client1 over only then.
+    client1.succeed("swanctl --rekey --child vpn")
+    vpnk2.succeed(
+        "swanctl --rekey --child client1 && until journalctl -u strongswan-swanctl --since @" + since[vpnk2]
+        + " | sed -n \"/vici rekey CHILD_SA 'client1'/,\\$p\" | grep -q 'generating CREATE_CHILD_SA request'; do sleep 0.05; done"
+    )
     vpnk2.succeed("handover move client1 '[2001:db8:3::13]:4712'")
     client1.wait_until_succeeds(f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF '{replaced}'")
     client1.wait_until_succeeds(f"test $({sas} | grep -o spi-in= | wc -l) = 1")
