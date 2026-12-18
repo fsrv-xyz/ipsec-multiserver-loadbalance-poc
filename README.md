@@ -249,8 +249,8 @@ running libreswan:
 route-based, with a network of its own (`2001:db8:200:<n>0::/64`, `10.200.<n>0.0/24`) behind an XFRM interface, its
 SA's selectors covering everything, its CHILD SA set up by the first packet into the interface. Each VPNK has an XFRM
 interface per client, if_id 10*n* + *k*, and routes the client's networks into it; updown announces them. The VPNKs
-rekey CHILD SAs after 30 s, authenticate anew after 2 min and delete a CHILD SA after 10 s without traffic (production:
-1 h, 4 h, 60 min); the clients keep a ping running. DPD gives up after 47 s (`retransmit_tries = 3`).
+rekey CHILD SAs after 30 s, authenticate anew after 2 min, 30 s of it margin, and delete a CHILD SA after 10 s without
+traffic (production: 1 h, 4 h, 60 min); the clients keep a ping running. DPD gives up after 47 s (`retransmit_tries = 3`).
 
 | Subtest | |
 |---|---|
@@ -263,8 +263,9 @@ rekey CHILD SAs after 30 s, authenticate anew after 2 min and delete a CHILD SA 
 | `reconnect-elsewhere` | client1 starts over without a DELETE and connects to vpnk3: vpnk1 keeps the old SA until DPD gives up |
 | `reconnect-at-source` | client1 starts over without a DELETE while vpnk3 hands it over to vpnk1, and connects to vpnk3 again: vpnk3 deletes the passive copy, the handover fails, vpnk3 drops its detour and keeps the new SA; vpnk1 activated the copy and keeps it until DPD gives up |
 
-Measured in a local run (2026-12-18): no ping lost in the six handovers of the first three, at most 12 of 15000 in
-`vpnk-reauth`, 6 to 8 in `break-before-make`; the CHILD SA went 10 s after the handover; DPD gave up after 48 and 49 s.
+Measured in two local runs (2026-12-18): no ping lost in the six handovers of the first three, at most 12 of 15000 in
+`vpnk-reauth`, 6 to 9 in `break-before-make`; the CHILD SA went 10 or 11 s after the handover; DPD gave up after 48 to
+50 s.
 
 `scale`: loader stands for 200 clients, a connection each (`load1` to `load200`) with an address from a pool of its
 own, as production's VPNKs have a connection per profile. All connect to vpnk1, then vpnk1 hands them over to vpnk2 at

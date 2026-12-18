@@ -110,7 +110,13 @@ in
           inactivity = "10s";
           dpd_action = "clear";
         };
-      } // (if client.route then { reauth_time = "120s"; } else { pools = [ "${name}-v6" "${name}-v4" ]; })
+      } // (if client.route then {
+        reauth_time = "120s";
+        # A reauthentication that meets a CHILD SA closing after its rekey waits up to 15 s (RETRY_INTERVAL), past
+        # the default 10 %.
+        over_time = "30s";
+        rand_time = "12s";
+      } else { pools = [ "${name}-v6" "${name}-v4" ]; })
         // production) (lib.filterAttrs (_: client: client.load == 0) clients)
       // lib.mapAttrs (name: _: {
         pools = [ name ];
