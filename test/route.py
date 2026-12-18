@@ -144,6 +144,7 @@ with subtest("reconnect-at-source"):
     reconnect(client1)
     assert ended(vpnk3) != 0, "vpnk3 handed client1 over"
     unslow(vpnk3, 1)
+    restore(vpnk3)
     vpnk3.succeed("grep -q 'gone here' /tmp/move")
     vpnk3.fail("ip -6 route show table 210 | grep -q . || ip -4 route show table 210 | grep -q .")
     start = time.monotonic()
