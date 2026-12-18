@@ -270,7 +270,8 @@ Measured in two local runs (2026-12-18): no ping lost in the six handovers of th
 `scale`: loader stands for 200 clients, a connection each (`load1` to `load200`) with an address from a pool of its
 own, as production's VPNKs have a connection per profile. All connect to vpnk1, then vpnk1 hands them over to vpnk2 at
 once, 200 requests on `handover`'s control socket: afterwards all are at vpnk2, none at vpnk1, none passive anywhere,
-and the router steers every SPI to vpnk2. In a local run (2026-12-18) that took 26 s.
+and the router steers every SPI to vpnk2. In a local run (2026-12-18) that took 26 s, in CI 23 to 49 s. Then vpnk1
+asks vpnk2 200 times at once whether it took an SA, as sources whose commit went unanswered do: each gets its answer.
 
 Measured in pings at 10 ms (KVM, 2026-12-16, three runs):
 

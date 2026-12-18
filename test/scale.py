@@ -60,3 +60,27 @@ with subtest("drain"):
         time.sleep(1)
     missing = unsteered()
     assert not missing, f"{len(missing)} SPIs not steered to vpnk2, such as {missing[0]}"
+
+# A source whose commit went unanswered asks the target whether it took the SA: as many at once as were under way.
+asker = """
+import asyncio, collections, json, sys
+
+async def ask(i):
+    reader, writer = await asyncio.open_connection(sys.argv[1], 4712)
+    writer.write(json.dumps({"Name": "none", "IKE": [i % 256] * 16, "Ask": True}).encode() + b"\\n")
+    reply = json.loads(await reader.readline())
+    writer.close()
+    return reply["Error"]
+
+async def main():
+    for error, n in collections.Counter(await asyncio.gather(*(ask(i) for i in range(int(sys.argv[2]))))).items():
+        print(n, error)
+
+asyncio.run(main())
+"""
+
+with subtest("asks"):
+    # vpnk2 answers each, that it did not take an SA it never had.
+    vpnk1.succeed(f"echo {base64.b64encode(asker.encode()).decode()} | base64 -d > /tmp/asker.py")
+    answers = vpnk1.succeed(f"python3 /tmp/asker.py 2001:db8:3::12 {count}").strip()
+    assert answers == f"{count} did not take the SA", answers
