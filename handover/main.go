@@ -258,7 +258,10 @@ func (d *daemon) locked(f func() error) error {
 	return f()
 }
 
-var errBusy = errors.New("an IKE or CHILD SA is being rekeyed")
+var errBusy = errors.New("an IKE or CHILD SA is being rekeyed or authenticated anew")
+
+// As when the client connected anew with INITIAL_CONTACT, charon deleted the passive SA.
+var errGone = errors.New("the IKE SA is gone here")
 
 // What a target answers when it did not activate the SA; any other error is no answer.
 var errNotTaken = errors.New("did not take the SA")
@@ -287,8 +290,11 @@ func (d *daemon) give(name, to string) error {
 		return fmt.Errorf("%q is no IP address and port", to)
 	}
 	var det *detour
-	sent, err := hand(to, t, func() (err error) {
-		det, err = reroute(sa.vips, target)
+	sent, err := hand(to, t, func() error {
+		dsts, err := addresses(sa)
+		if err == nil {
+			det, err = reroute(dsts, target)
+		}
 		return err
 	})
 	if err != nil && sent {
@@ -313,6 +319,10 @@ func (d *daemon) give(name, to string) error {
 	}
 
 	if err := d.locked(func() error { return d.withdraw(sa) }); err != nil {
+		// The client's addresses may be back here, in an SA the client made anew.
+		if errors.Is(err, errGone) {
+			det.clear()
+		}
 		return err
 	}
 	det.drain(linger, lull, lingerMax)
@@ -327,11 +337,11 @@ func (d *daemon) export(name string) (ikeSA, transfer, error) {
 	if err != nil {
 		return ikeSA{}, transfer{}, err
 	}
-	established := slices.DeleteFunc(slices.Clone(sas), func(sa ikeSA) bool { return sa.state != "ESTABLISHED" })
-	if len(established) != 1 {
-		return ikeSA{}, transfer{}, fmt.Errorf("%d IKE SAs named %s established", len(established), name)
+	if len(sas) == 0 {
+		return ikeSA{}, transfer{}, fmt.Errorf("no IKE SA named %s", name)
 	}
-	if len(sas) > 1 || sas[0].busy {
+	// Two in a reauthentication, none established in one that deletes the old IKE SA first.
+	if len(sas) > 1 || sas[0].state != "ESTABLISHED" || sas[0].busy {
 		return ikeSA{}, transfer{}, errBusy
 	}
 	sa := sas[0]
@@ -555,6 +565,8 @@ type ikeSA struct {
 	id               ikeID
 	in, out          []uint32
 	vips             []net.IP
+	// Those of the XFRM interfaces its CHILD SAs go through.
+	ifids []uint32
 	// The client's address and port.
 	remote string
 	// A CHILD SA being set up, rekeyed or deleted.
@@ -595,7 +607,8 @@ func (d *daemon) withdraw(sa ikeSA) error {
 	if err := d.vici.Subscribe("child-updown"); err != nil {
 		return err
 	}
-	return d.tell(sa, "w", func() bool {
+	gone := false
+	err := d.tell(sa, "w", func() bool {
 		for timeout := time.After(time.Second); ; {
 			select {
 			case e := <-events:
@@ -604,10 +617,16 @@ func (d *daemon) withdraw(sa ikeSA) error {
 					return true
 				}
 			case <-timeout:
-				return false
+				sas, err := d.list(sa.name)
+				gone = err == nil && !slices.ContainsFunc(sas, func(o ikeSA) bool { return o.id == sa.id })
+				return gone
 			}
 		}
 	})
+	if gone {
+		return errGone
+	}
+	return err
 }
 
 func (d *daemon) wait(name string, id ikeID, state string, inbound []uint32, remote string, limit time.Duration) (
@@ -702,6 +721,9 @@ func (d *daemon) list(name string) ([]ikeSA, error) {
 				}
 				sa.in = append(sa.in, uint32(in))
 				sa.out = append(sa.out, uint32(out))
+				if ifid, err := strconv.ParseUint(str(c, "if-id-out"), 16, 32); err == nil {
+					sa.ifids = append(sa.ifids, uint32(ifid))
+				}
 			}
 			sas = append(sas, sa)
 		}

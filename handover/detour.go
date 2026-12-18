@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -39,30 +40,62 @@ func detourRules() error {
 // A detour sends what reaches the source for the client's addresses on to the target, unencrypted over the inside
 // link: the target encrypts it after all the source had encrypted before, which the client then gets first. Policies
 // that let it pass, ahead of charon's, leave those in place, as a packet that found one deleted under it would be lost.
+// A route-based SA's policies carry an if_id, which forwarded packets never match: there the bypass policies count
+// the detour's packets for drain only.
 type detour struct {
 	routes   []netlink.Route
 	bypasses []netlink.XfrmPolicy
 }
 
-func reroute(vips []net.IP, target net.IP) (*detour, error) {
+// addresses are the client's: its virtual IPs, and the networks routed into the XFRM interfaces of its CHILD SAs.
+func addresses(sa ikeSA) ([]*net.IPNet, error) {
+	var dsts []*net.IPNet
+	for _, vip := range sa.vips {
+		bits := 128
+		if vip.To4() != nil {
+			bits = 32
+		}
+		dsts = append(dsts, &net.IPNet{IP: vip, Mask: net.CIDRMask(bits, bits)})
+	}
+	if len(sa.ifids) == 0 {
+		return dsts, nil
+	}
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, err
+	}
+	for _, link := range links {
+		if x, ok := link.(*netlink.Xfrmi); !ok || !slices.Contains(sa.ifids, x.Ifid) {
+			continue
+		}
+		routes, err := netlink.RouteList(link, netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range routes {
+			// The kernel's own, as the link's fe80::/64, are no client's.
+			if r.Dst != nil && r.Protocol != unix.RTPROT_KERNEL {
+				dsts = append(dsts, r.Dst)
+			}
+		}
+	}
+	return dsts, nil
+}
+
+func reroute(dsts []*net.IPNet, target net.IP) (*detour, error) {
 	d := &detour{}
-	for _, vip := range vips {
-		r := netlink.Route{Table: detours, Gw: target}
+	for _, dst := range dsts {
+		r := netlink.Route{Table: detours, Gw: target, Dst: dst}
 		from := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
-		switch {
-		case vip.To4() == nil:
-			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(128, 128)}
-		case target.To4() != nil:
-			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
+		if dst.IP.To4() != nil {
 			from = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-		default:
-			r.Dst = &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
-			r.Gw, r.Via = nil, &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: target}
-			from = &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+			if target.To4() == nil {
+				r.Gw, r.Via = nil, &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: target}
+			}
 		}
 		if err := netlink.RouteReplace(&r); err != nil {
 			d.clear()
-			return nil, fmt.Errorf("routing %s to %s: %w", vip, target, err)
+			return nil, fmt.Errorf("routing %s to %s: %w", dst, target, err)
 		}
 		d.routes = append(d.routes, r)
 		bypass := netlink.XfrmPolicy{
@@ -73,7 +106,7 @@ func reroute(vips []net.IP, target net.IP) (*detour, error) {
 		}
 		if err := netlink.XfrmPolicyUpdate(&bypass); err != nil {
 			d.clear()
-			return nil, fmt.Errorf("letting %s pass: %w", vip, err)
+			return nil, fmt.Errorf("letting %s pass: %w", dst, err)
 		}
 		d.bypasses = append(d.bypasses, bypass)
 	}
