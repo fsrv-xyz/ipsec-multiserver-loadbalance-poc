@@ -4,11 +4,16 @@ A NixOS VM test: client1 (over IPv6) and client4 (over IPv4) move from vpnk1 to 
 pings and a TCP connection run through the tunnel. Each VPNK hands their SAs over to the next, keys, message IDs and
 sequence numbers included: the clients keep their SAs and lose no packet. client2 and client3 sit behind one IPv4
 NAT: client3 moves to vpnk3, client2 stays on vpnk1. New connections then spread over the VPNKs, and vpnk1 is drained.
-Every link and every tunnel carries IPv4 and IPv6.
+Every link and every tunnel carries IPv4 and IPv6. `move-prod` and `faults-prod` run the same with production's
+settings, `route` with production's route-based clients and timers, `scale` hands 200 SAs over at once.
 
 ```sh
 nix build -L .#checks.x86_64-linux.move
 nix build -L .#checks.x86_64-linux.faults
+nix build -L .#checks.x86_64-linux.move-prod
+nix build -L .#checks.x86_64-linux.faults-prod
+nix build -L .#checks.x86_64-linux.route
+nix build -L .#checks.x86_64-linux.scale
 ```
 
 ```
@@ -26,25 +31,31 @@ Unlike in the drawing, vpnk2 has a link to the router, as the others.
 steer/     steer.c and services.steer, for the router
 spis/      spis and services.spis, for each VPN concentrator
 handover/  handover and services.handover, for each VPN concentrator, with a patch to strongSwan's ha plugin
-test/      the tests: default.nix puts together the nodes (client, libreswan, nat, router, vpnk, intern), lib.py and
-           setup.py come first in both, move.nix and move.py, faults.nix and faults.py
+test/      the tests: default.nix puts together the nodes (client, routed, libreswan, nat, router, vpnk, intern), lib.py
+           and setup.py come first in all, then move, faults, route and scale, each a .nix and a .py
 ```
 
 ## Steering
 
 The router routes the service addresses to vpnk1, and to vpnk*n* in table 10*n* for packets marked 10*n*
 (`ip -4 rule` and `ip -6 rule fwmark 10n lookup 10n`). The marks come from `steer`, a tc program on the router's link
-to the clients (`steer/steer.c`). It reads a packet's SPI (the initiator's IKE SPI or the ESP SPI, also in UDP behind a
-NAT), over IPv4 or IPv6, and takes the first mark it finds in three maps:
+to the clients (`steer/steer.c`). It reads a packet's SPIs (the IKE SPIs or the ESP SPI, also in UDP behind a NAT), over
+IPv4 or IPv6, and takes the first mark it finds in four maps:
 
 1. `steer_sas`: an SPI and its mark, set by the VPNKs. `spis` (`spis/main.go`) runs on every VPNK, lists charon's SAs
    over vici after every change charon reports, and sends the router one line per SPI that came or went. On the router
    the socket unit `steer-sas` takes the lines on port 4711 and writes them into `steer_sas` with bpftool. So an SA
    reaches the VPNK that holds it, from whatever address the client sends, through rekeys too. The router deletes an
-   SPI only while it still leads to the VPNK that reports it gone: after a handover, the target has reported it.
-2. `steer_clients`: a client's address and its mark, set by the operator to move the client's next connection. An
+   SPI only while it still leads to the VPNK that reports it gone: after a handover, the target has reported it. The
+   key is the initiator's IKE SPI or the ESP SPI.
+2. `steer_vpnks`: a label and its mark, from `services.steer.labels`, for SPIs no VPNK has reported yet, as right
+   after a rekey, or in an IKE SA the VPNK initiated itself to authenticate the client anew. The label is the top four
+   bits of the SPI the VPNK chose: of the responder's IKE SPI when the client sends as initiator, else of the
+   initiator's, and of the ESP SPI. Each VPNK labels its IKE SPIs with its number (`charon.spi_mask`, `spi_label`), its
+   ESP SPIs by its range (below). An IKE_SA_INIT request carries no SPI of the VPNK's yet and goes on to the next map.
+3. `steer_clients`: a client's address and its mark, set by the operator to move the client's next connection. An
    IPv4 address is held as IPv4-mapped IPv6 address, `::ffff:a.b.c.d`.
-3. `steer_buckets`: 16 marks, set by the operator, one of which a hash of the sender's address (IPv4 mapped as above)
+4. `steer_buckets`: 16 marks, set by the operator, one of which a hash of the sender's address (IPv4 mapped as above)
    picks. All of a client's packets, and those of the clients behind one NAT, land in the same bucket. A bucket of 0,
    as at the test's start, leaves the packet to the router's own route, to vpnk1.
 
@@ -74,7 +85,9 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   nonces, from which the keys follow, identities, addresses, virtual IPs, message IDs, each CHILD SA. `handover`
   (`handover/main.go`) takes them on 127.0.0.2 and keeps them per IKE SA, with those of the IKE SAs it rekeyed, as its
   CHILD SAs may stem from their keys, and of the client's moves the last only. They stay on the VPNK until a move, and
-  go to its target only.
+  go to its target only. `handover` keeps them in `/run/handover` as well, with the SAs it took, and reads them again
+  when it restarts; the plugin sends each message once, into a socket systemd holds (`handover.socket`), where what
+  charon sends meanwhile waits.
 - **The move.** The source waits while a CHILD SA is being set up or rekeyed, up to 10 s; one replaced in a rekey,
   kept 5 s for what is still under way, stays behind. It makes the IKE SA passive: charon no longer answers or sends
   for it, while its CHILD SAs keep carrying packets. It sends the record and the CHILD SAs' ESP sequence numbers to
@@ -82,7 +95,9 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   the client where the source has it, `handover` sets their sequence numbers (`XFRM_MSG_NEWAE`). Once the target is
   ready, the source sends what reaches it for the client on to the target, unencrypted over the inside link: outbound
   policies of its own let the client's addresses pass ahead of charon's, and routes in table 210, which a rule looks
-  up before charon's table 220, lead them to the target. charon's policies stay, as a packet that found one deleted
+  up before charon's table 220, lead them to the target. The client's addresses are its virtual IPs, or for a
+  route-based SA the networks routed into the XFRM interfaces its CHILD SAs carry (their `if-id-out`): forwarded
+  packets match no policy with an if_id, so there the source's policies only count what takes the detour. charon's policies stay, as a packet that found one deleted
   under it would be lost; the source's own carry a mark, as the kernel replaces a policy of the same selector and mark
   whatever the priority. Then it commits, and only then does the target activate the SAs: updown writes the client's
   routes, BIRD announces them, `spis` reports the SPIs and the router sends the client's packets to the target.
@@ -93,14 +108,16 @@ moves client1's IKE SA, with its CHILD SAs, from vpnk1 to vpnk2. The client keep
   will: it keeps its copy 2 s longer, for what the detour still sends it, and the source takes its own back. The
   target waits for the commit longer than the source for the answer, so that the source asks first. After the
   handover, the source takes its routes down, waits for intern to follow, deletes its passive copy, which sends the
-  client nothing, and the detour.
+  client nothing, and the detour. Should charon have deleted the passive copy meanwhile, as when the client connected
+  anew with INITIAL_CONTACT, the source drops the detour at once, which would take the new SA's traffic away.
 - **Sequence numbers.** The plugin installs a CHILD SA with no packet counted: the client would drop what the target
   sends as replayed. The target counts on from 2^20 above the source, past whatever the source still encrypts. A
   packet of the source that reached the client after one of the target would fall below the client's replay window;
   with the detour, everything the source encrypted left before anything that the target encrypts reached the source.
 - **The patch** (`handover/strongswan.patch`) adds commands for one IKE SA, by its unique ID, to the plugin's control
-  FIFO, `/var/run/charon.ha`: `p` makes it passive, `a` makes it active, its CHILD SAs moved to its current addresses
-  and reported up to updown and vici, `w` reports them down, `r` makes it active again where `p` made it passive. The
+  FIFO, `/var/run/charon.ha`: `p` makes it passive, `a` makes it active, its CHILD SAs moved to its current addresses,
+  reported up to updown and vici and timed for inactivity, which the plugin's CHILD SAs otherwise never are, `w`
+  reports them down, `r` makes it active again where `p` made it passive. The
   FIFO's own commands take or drop whole segments, all SAs whose peer address hashes alike, and destroy the half-open
   ones among them. The patch also sends address changes (MOBIKE, NAT), which the plugin keeps to the node they happen
   on, and moves a passive IKE SA's CHILD SAs along, which the plugin leaves where it installed them: the target would
@@ -120,8 +137,12 @@ inputs.ipsec-multiserver-loadbalance-poc.url = "github:fsrv-xyz/ipsec-multiserve
 # in each host's modules
 imports = [ inputs.ipsec-multiserver-loadbalance-poc.nixosModules.default ];
 
-# the router: the link the clients come in on, and a mark and routing table per concentrator
-services.steer = { interface = "clients"; tables = [ 101 102 103 ]; };
+# the router: the link the clients come in on, a mark and routing table per concentrator, and its mark per SPI label
+services.steer = {
+  interface = "clients";
+  tables = [ 101 102 103 ];
+  labels = { "1" = 101; "2" = 102; "3" = 103; };
+};
 
 # each concentrator: where steer takes the reports, and its own mark
 services.spis = { router = "[2001:db8:2::1]:4711"; mark = 101; };
@@ -132,7 +153,7 @@ services.handover = { enable = true; listen = "[2001:db8:3::11]:4712"; };
 
 The routes of the service addresses in those tables, the filter that keeps clients off the concentrators' own
 addresses, the one that keeps `handover`'s port to the other concentrators, the SPI ranges and the client connections
-are the hosts' own configuration; `test/` shows each. Clients reach the inside addresses through their tunnels too.
+and labels are the hosts' own configuration; `test/` shows each. Clients reach the inside addresses through their tunnels too.
 
 ## Operating
 
@@ -164,10 +185,15 @@ Rotate the fleet by draining each VPNK into the one serviced just before it: eve
 
 ## The tests
 
-Two checks, each on VMs of its own: `move` and `faults`. After each move, `connected` checks both tunnel addresses at
-the client, both routes at intern and a ping over IPv4. The pings that count losses go over IPv6. VPNKs and clients
-run DPD every 2 s, so that exchanges of both are under way while SAs are handed over. After every handover, the source
-holds no ESP SA, policy or table 100 route of the client.
+Six checks, each on VMs of its own: `move`, `faults`, the same two with production's settings, `route` and `scale`.
+After each move, `connected` checks both tunnel addresses at the client, both routes at intern and a ping over IPv4.
+The pings that count losses go over IPv6. VPNKs and clients run DPD every 2 s, so that exchanges of both are under way
+while SAs are handed over. After every handover, the source holds no ESP SA, policy or table 100 route of the client.
+
+`move-prod` and `faults-prod` run every subtest of `move` and `faults` as production does: ESP in UDP for every client
+(`encap = yes`, on the VPNKs too), IKE `aes256-sha256-prfsha256-ecp256-ecp384` and ESP `aes256-sha256-ecp256-ecp384`
+(a key exchange in every CHILD SA rekey, which `rekey` asserts before `vpnk-rekey` hands such SAs over), `unique =
+replace` on the VPNKs; libreswan with `encapsulation=yes` and the same algorithms.
 
 `move`:
 
@@ -206,6 +232,7 @@ running libreswan:
 | `no-ready` | vpnk2 takes the transfer, but its answers never leave: vpnk1 gives up after 30 s and keeps client1, vpnk2 deletes its copy, no ping lost |
 | `lost-commit-answer` | vpnk2's answer to the commit is lost: vpnk1 asks vpnk2, which has client1 active, and finishes the handover, no ping lost |
 | `handed-on-before-asked` | vpnk2's answer to vpnk1's commit is lost, and vpnk2 hands client1 on to vpnk3 before vpnk1 asks: vpnk2 answers that it took client1, vpnk1 finishes, client1 is active at vpnk3 alone, no ping lost |
+| `target-restart` | vpnk3's answer to vpnk2's commit is lost, and its `handover` is killed once it activated client1: started again, it answers vpnk2's question from what it kept, and vpnk2 finishes, no ping lost |
 | `lost-commit` | the commit never reaches vpnk3: vpnk3 deletes its copy after 30 s, vpnk2, asking, learns so and keeps client1, active, no ping lost |
 | `two-children` | client1 has a second CHILD SA, for intern's IPv6 address alone: both are handed over, no ping lost through either; the first carries on once the second goes |
 | `esn` | with a CHILD SA of extended sequence numbers, vpnk3 refuses to hand client1 over, and client1 stays, active, no ping lost |
@@ -213,9 +240,36 @@ running libreswan:
 | `auth` | client2 and client3 are handed over to vpnk3 and authenticate anew there, steered by `steer_clients`; client3's ESP in UDP over IPv6 follows its SPIs. Then vpnk3 hands them on |
 | `reauth` | client1 authenticates anew at vpnk2, which keeps its routes and hands the new SAs on |
 | `reauth-elsewhere` | client1, at vpnk3, authenticates anew while `steer_clients` sends it to vpnk2: its new SAs come up at vpnk2, vpnk3 keeps nothing of it, at most 2 s of pings lost |
-| `handover-restart` | after `handover` on vpnk2 restarts, it refuses to hand over client1's SAs, which it has no record of, and client1 stays, no ping lost; once client1 authenticates anew, it hands it over |
-| `soak` | client1 goes between vpnk1 and vpnk2 twelve times while it rekeys its CHILD SA every 3 s and its IKE SA every 12 s: one IKE SA at one VPNK afterwards, none passive anywhere, at most 1 s of pings lost to the rekeys |
+| `handover-restart` | `handover` on vpnk2 stands still while client1 rekeys its CHILD SA, then restarts: it hands client1 over from what it kept and what the socket held meanwhile |
+| `soak` | client1 goes between vpnk1 and vpnk2 twelve times while it rekeys its CHILD SA every 3 s and its IKE SA every 12 s: one IKE SA at one VPNK afterwards, none passive anywhere, at most 10 pings lost |
+| `collision` | client1 and vpnk2 rekey client1's CHILD SA at once, their requests crossing, and vpnk2 hands client1 over right after: one CHILD SA at vpnk3, at most 50 pings lost |
 | `source-crash` | vpnk3 crashes after it handed client4 over, before it deleted its copy: client4 keeps its SAs at vpnk1, no ping lost |
+
+`route`, with production's clients and settings: client1 over IPv6 and client4 over IPv4 behind the NAT, each
+route-based, with a network of its own (`2001:db8:200:<n>0::/64`, `10.200.<n>0.0/24`) behind an XFRM interface, its
+SA's selectors covering everything, its CHILD SA set up by the first packet into the interface. Each VPNK has an XFRM
+interface per client, if_id 10*n* + *k*, and routes the client's networks into it; updown announces them. The VPNKs
+rekey CHILD SAs after 30 s, authenticate anew after 2 min and delete a CHILD SA after 10 s without traffic (production:
+1 h, 4 h, 60 min); the clients keep a ping running. DPD gives up after 47 s (`retransmit_tries = 3`).
+
+| Subtest | |
+|---|---|
+| `no-default` | intern learns the clients' networks, no default route |
+| `vpnk1-vpnk2`, `vpnk2-vpnk3`, `vpnk3-vpnk1` | after a rekey of the source's own, both clients go to the next VPNK, both at one VPNK before and after, their policies told apart by if_id alone: no ping lost, SAs unchanged, client1's TCP connection carries on |
+| `expiry` | stays of 40 s at each VPNK: each rekeys the CHILD SAs it took, at most 50 pings lost, one IKE SA at that VPNK |
+| `vpnk-reauth` | both stay 2.5 min at vpnk2 while `steer_clients` sends them to vpnk1: vpnk2 authenticates them anew, initiating, its packets reaching it by the label of its SPIs; at most 50 pings lost |
+| `inactivity` | client4 goes quiet after a handover to vpnk3: vpnk3 deletes the CHILD SA it took after 10 s, before its first rekey; the next packet sets one up |
+| `break-before-make` | client4 authenticates anew deleting its IKE SA first, as production's client package on strongSwan before 6.0; the pings in between are lost |
+| `reconnect-elsewhere` | client1 starts over without a DELETE and connects to vpnk3: vpnk1 keeps the old SA until DPD gives up |
+| `reconnect-at-source` | client1 starts over without a DELETE while vpnk3 hands it over to vpnk1, and connects to vpnk3 again: vpnk3 deletes the passive copy, the handover fails, vpnk3 drops its detour and keeps the new SA; vpnk1 activated the copy and keeps it until DPD gives up |
+
+Measured in a local run (2026-12-18): no ping lost in the six handovers of the first three, at most 12 of 15000 in
+`vpnk-reauth`, 6 to 8 in `break-before-make`; the CHILD SA went 10 s after the handover; DPD gave up after 48 and 49 s.
+
+`scale`: loader stands for 200 clients, a connection each (`load1` to `load200`) with an address from a pool of its
+own, as production's VPNKs have a connection per profile. All connect to vpnk1, then vpnk1 hands them over to vpnk2 at
+once, 200 requests on `handover`'s control socket: afterwards all are at vpnk2, none at vpnk1, none passive anywhere,
+and the router steers every SPI to vpnk2. In a local run (2026-12-18) that took 194 s, see the limits.
 
 Measured in pings at 10 ms (KVM, 2026-12-16, three runs):
 
@@ -234,9 +288,11 @@ Ad hoc, outside the test (2026-12-16, one run each):
 
 - **50 handovers** of client1 between vpnk1 and vpnk2 while it rekeyed its CHILD SA every 3 s: each took 2.1 s,
   client1 kept its IKE SA, vpnk2 and vpnk3 held nothing afterwards. 60 of 10580 pings were lost, all within 40 ms after
-  a rekey while client1 was at vpnk2; 20 rekeys at vpnk1 without handovers lost none. See the limit on rekeys below.
+  a rekey while client1 was at vpnk2; 20 rekeys at vpnk1 without handovers lost none. steer now sends such new SPIs
+  by their label.
 - **`concurrent` lost one ping** of client4 out of 3000 once in nine runs, with no IKE or xfrm error logged; not
-  followed up.
+  followed up. In CI on 2026-12-18 it lost one in `move` (client4) and in `move-prod` (client2, which does not move)
+  and none when both jobs ran again.
 - **TCP filling the link**, about 400 Mbit/s down to client1 and 550 up from client4, through six handovers: no
   packet dropped by IPsec, but the retransmits rose from 1607 to 2699 down and from 1406 to 1928 up (1780 to 2484 and
   1353 to 1788 in a second run), the handovers reordering what the source and the target forward. The connections
@@ -273,6 +329,8 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   (MOBIKE `ADD_6_ADDR`, `ADD_4_ADDR`, the inside ones too). After an address change the client would otherwise reach
   the VPNK at its outside address, past `steer`. The router drops what clients send to the VPNKs' link.
 - **The same connections on every VPNK.** The target's charon finds the handed-over SA's connection by its name.
+- **A route-based client's XFRM interface on every VPNK**, with the client's networks routed into it. Its if_id may
+  differ from VPNK to VPNK: the target sets the CHILD SAs up with its own connection's.
 - **The source passive before its record leaves.** An IKE request it answered afterwards would put the target's
   message IDs behind the client's.
 
@@ -281,22 +339,33 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
 - **Nothing secures the lines to the router.** Anyone who reaches port 4711 can steer any SA.
 - **The handover carries keys in clear** over the inside link, and anyone who reaches `handover`'s port can install
   SAs on a VPNK.
-- **`handover` knows the SAs it saw begin.** After its restart, an SA from before is handed over only once the
-  client has connected again.
+- **`handover` keeps its records in `/run/handover`.** After a reboot it knows only the SAs it saw begin since. A
+  restart that outlasts what the socket's receive buffer holds loses charon's messages meanwhile, and a `handover`
+  killed in the middle of a move leaves the SA passive at the source, or its detour in place.
 - **The source's last packets must reach the client before the target's first.** The detour sees to it, unless a queue
   toward the router on the source is so long that the target's packets, the longer way round, overtake it. With TCP
   filling the link of a GitHub runner, client1 once dropped 32 packets as replayed in six handovers, presumably so.
 - **A commit the target answers to neither directly nor when asked** leaves the SA passive at the source: it cannot
   tell whether the target took it.
-- **A CHILD rekey loses 1 to 4 pings unless the SA is at the VPNK that unknown SPIs go to** (by `steer_clients` or the
-  bucket, vpnk1 while the buckets are empty): the client sends with the new SPI before `spis` has reported it.
-  Handovers put SAs elsewhere than that VPNK more often.
 - **The source waits for intern by the traffic it still gets** before it deletes its copy: at least 2 s, and until
   no packet for the client has taken the detour for 2 s, at most 15 s. Should nothing come for the client for 2 s
   while intern still routes to the source, what comes next is lost.
 - **A source may allocate an inbound SPI again that a handed-over SA still uses** elsewhere: both VPNKs then report it,
   and the router steers it to the last one.
 - **Not carried:** extended sequence numbers. `handover` refuses such SAs.
+- **A move restarts the VPNK's clocks.** The target sets the CHILD SAs up anew, with their whole lifetimes, and
+  schedules the IKE SA's rekeying and reauthentication from its activation (`set_state` in `ike_sa.c`): a client moved
+  more often than the VPNK's timers is never rekeyed or authenticated anew by the VPNK. A VPNK keeps the jobs it
+  scheduled while it held an SA before, though: when the SA comes back, the first of them that is due fires, earlier
+  than its own timer. The client's own timers still bound every key. A move waits up to 10 s for a reauthentication
+  to finish.
+- **No uniqueness across VPNKs.** A client that connects anew at another VPNK without deleting its SA leaves the old
+  one there until DPD finds the client gone; until then both VPNKs announce its addresses. Should the old VPNK's
+  reauthentication come due meanwhile, the client takes the new IKE SA as responder and keeps SAs at both. One that connects anew at
+  the source while it hands the SA over has the source delete its passive copy, but the target may still activate
+  it, and keeps it until DPD.
+- **No overlapping client networks.** The detour routes by destination in one table: clients of different profiles
+  with the same networks (VRFs) would need it per VRF, and an encapsulation that keeps them apart on the inside link.
 - **A crash of the router cuts the SAs on VPNKs other than vpnk1** until `spis` has reported them again, up to a
   keepalive interval after the boot. It also empties `steer_clients` and `steer_buckets`: new connections go to vpnk1
   until the operator fills them again.
@@ -309,6 +378,8 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   the bucket sends it: elsewhere than the VPNK holding the SA, pings are lost until BGP has followed, about 1 s.
 - **Not tested:** clients other than strongSwan's and libreswan, such as those of Windows, macOS, iOS and Android,
   which no NixOS VM runs.
+- **Many moves at once take about 1 s each.** charon's ha FIFO drops a command written while it acts on another, and
+  `handover` repeats it after 1 s: in `scale`, 188 of 200 `w` repeated, 194 s for the 200 moves.
 - **Every VPNK needs the same version of `handover`.** A target from before the question after an unanswered commit
   would take the question for a transfer of the SA it already has active, fail to recreate it and delete it.
 - **After an address change, strongSwan's client sends new connections outside the tunnel.** charon's route in table
