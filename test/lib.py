@@ -83,8 +83,9 @@ def ping(client, count, family=6):
 
 def lost(client, family=6):
     client.wait_until_succeeds(f"grep -q 'packets transmitted' /tmp/ping{family}")
-    summary = re.search(r"(\d+) packets transmitted, (\d+) received", client.succeed(f"cat /tmp/ping{family}"))
-    assert summary, "ping printed no summary"
+    output = client.succeed(f"cat /tmp/ping{family}")
+    summary = re.search(r"(\d+) packets transmitted, (\d+) received", output)
+    assert summary, f"ping printed no summary: {output[-400:]!r}"
     sent, answered = map(int, summary.groups())
     print(f"{client.name}: {sent - answered} of {sent} pings lost, one every 10 ms")
     return sent - answered
