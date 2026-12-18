@@ -141,6 +141,9 @@ with subtest("rekey"):
     rekey("--child vpn", "spi-in")
     for client in (client1, client4):
         vpnk3.succeed(holds(client))
+        if prod:
+            # Keys of its own, from a key exchange: none came with the CHILD SA the IKE_AUTH set up.
+            client.succeed(f"{sas} | grep -o 'child-sas .*' | grep -q dh-group=")
     carries_on()
 
 with subtest("vpnk-rekey"):

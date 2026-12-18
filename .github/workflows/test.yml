@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [move, faults]
+        check: [move, faults, move-prod, faults-prod]
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32

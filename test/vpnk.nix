@@ -1,7 +1,7 @@
 # A VPN concentrator between the router (outside) and the internal network (inside). Each holds the service addresses
 # the clients connect to; the router decides per client which one gets its packets, and spis tells it which SAs are
 # here. updown writes the clients' addresses into table 100, BIRD announces them to intern.
-{ n, psk, pki, service, clients }:
+{ n, psk, pki, service, clients, prod, ike, esp }:
 { lib, pkgs, ... }:
 let
   # Counts the CHILD SAs up per client address: in a reauthentication, the new one comes up before the old goes down.
@@ -81,9 +81,9 @@ in
           local_ts = [ "::/0" "0.0.0.0/0" ];
           updown = "${updown}";
           # Extended sequence numbers only if the client asks for nothing else.
-          esp_proposals = [ "default" "aes128gcm16-esn" ];
+          esp_proposals = esp.esp_proposals or [ "default" ] ++ [ "aes128gcm16-esn" ];
         };
-      }) clients;
+      } // ike // lib.optionalAttrs prod { unique = "replace"; }) clients;
       pools = lib.concatMapAttrs (name: client: {
         "${name}-v6".addrs = "${client.vip.v6}/128";
         "${name}-v4".addrs = "${client.vip.v4}/32";

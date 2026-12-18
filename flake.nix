@@ -17,10 +17,15 @@
 
       nixosModules.default.imports = [ ./steer/module.nix ./spis/module.nix ./handover/module.nix ];
 
-      checks.x86_64-linux = nixpkgs.lib.genAttrs [ "move" "faults" ] (test:
+      checks.x86_64-linux = nixpkgs.lib.mapAttrs (_: test:
         nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest {
-          imports = [ ./test/${test}.nix ];
+          imports = [ test ];
           defaults.imports = [ self.nixosModules.default ];
-        });
+        }) {
+          move = import ./test/move.nix { };
+          move-prod = import ./test/move.nix { prod = true; };
+          faults = import ./test/faults.nix { };
+          faults-prod = import ./test/faults.nix { prod = true; };
+        };
     };
 }
