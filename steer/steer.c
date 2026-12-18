@@ -1,6 +1,7 @@
 // Marks a client's IKE and ESP packets for the router's table of the VPNK that is to get them: by the SA's SPI, which
-// the VPNK holding the SA put into steer_sas, or else, for an SA no VPNK holds yet, by the client's address, which the
-// operator puts into steer_clients to move it, or else by a hash of that address into steer_buckets.
+// the VPNK holding the SA put into steer_sas, or else by the label of the SPI a VPNK chose, for an SA it has not
+// reported yet, or else, for an SA no VPNK holds yet, by the client's address, which the operator puts into
+// steer_clients to move it, or else by a hash of that address into steer_buckets.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
@@ -14,6 +15,8 @@
 // The maps are pinned under their names in /sys/fs/bpf and outlive the program: loading it again keeps what they hold.
 
 #define BUCKETS 16
+#define LABELS 16
+#define IKE_INITIATOR 0x08
 
 // By address, an IPv4 one as IPv4-mapped IPv6 address, ::ffff:a.b.c.d.
 struct {
@@ -43,6 +46,21 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } steer_buckets SEC(".maps");
 
+// Marks by the top four bits of the SPI the VPNK chose, its label (charon.spi_label, spi_min). A label of 0 leaves the
+// packet to the next map.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, LABELS);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} steer_vpnks SEC(".maps");
+
+struct ike_header {
+	__u64 initiator, responder;
+	__u8 next, version, exchange, flags;
+};
+
 static __u32 bucket(const struct in6_addr *addr)
 {
 	const __u32 *w = addr->in6_u.u6_addr32;
@@ -58,9 +76,11 @@ SEC("tc")
 int steer(struct __sk_buff *skb)
 {
 	struct in6_addr src = {};
+	struct ike_header ike;
 	struct udphdr udp;
-	__u32 l4, marker, *mark;
-	__u64 spi = 0;
+	__u32 l4, header = 0, marker, *mark;
+	// The SPI the VPNK chose: the responder's IKE SPI unless the client sends as responder, the ESP SPI.
+	__u64 spi = 0, own = 0;
 	__u8 proto;
 
 	if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
@@ -86,21 +106,34 @@ int steer(struct __sk_buff *skb)
 
 	if (proto == IPPROTO_ESP) {
 		bpf_skb_load_bytes(skb, l4, &spi, 4);
+		own = spi;
 	} else if (proto == IPPROTO_UDP && !bpf_skb_load_bytes(skb, l4, &udp, sizeof(udp))) {
 		if (udp.dest == bpf_htons(500)) {
-			bpf_skb_load_bytes(skb, l4 + sizeof(udp), &spi, 8);
+			header = l4 + sizeof(udp);
 		} else if (udp.dest == bpf_htons(4500) && !bpf_skb_load_bytes(skb, l4 + sizeof(udp), &marker, 4)) {
 			// IKE behind a zero non-ESP marker (RFC 3948), ESP in UDP otherwise.
 			if (marker)
-				spi = marker;
+				spi = own = marker;
 			else
-				bpf_skb_load_bytes(skb, l4 + sizeof(udp) + 4, &spi, 8);
+				header = l4 + sizeof(udp) + 4;
 		}
+	}
+	if (header && !bpf_skb_load_bytes(skb, header, &ike, sizeof(ike))) {
+		spi = ike.initiator;
+		// Zero in an IKE_SA_INIT request: no VPNK chose one yet.
+		own = ike.flags & IKE_INITIATOR ? ike.responder : ike.initiator;
 	}
 	if (!spi)
 		return TC_ACT_OK;
 
 	mark = bpf_map_lookup_elem(&steer_sas, &spi);
+	if (!mark && own) {
+		__u32 label = *(__u8 *)&own >> 4;
+
+		mark = bpf_map_lookup_elem(&steer_vpnks, &label);
+		if (mark && !*mark)
+			mark = 0;
+	}
 	if (!mark)
 		mark = bpf_map_lookup_elem(&steer_clients, &src);
 	if (!mark) {
