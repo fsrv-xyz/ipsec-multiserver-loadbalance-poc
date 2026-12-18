@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"slices"
 	"testing"
 )
@@ -74,5 +75,25 @@ func TestRecordSurvivesRestart(t *testing.T) {
 	again := &store{sas: map[ikeID]*lineage{}, dir: dir}
 	if err := again.load(); err != nil || len(again.sas) != 0 {
 		t.Fatalf("%d IKE SAs after the record went, %v", len(again.sas), err)
+	}
+}
+
+func TestQueuedMessagesFirst(t *testing.T) {
+	ha, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	charon, err := net.DialUDP("udp", nil, ha.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ikeID{3}
+	if _, err := charon.Write(slices.Concat([]byte{haVersion, ikeAdd, attrIKEID, 0}, id[:], []byte{0})); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{store: store{sas: map[ikeID]*lineage{}}, ha: ha, charon: charon.LocalAddr().(*net.UDPAddr)}
+	d.drain()
+	if d.store.sas[id] == nil {
+		t.Fatal("the queued message is not in the record")
 	}
 }

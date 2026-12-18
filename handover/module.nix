@@ -49,6 +49,8 @@ in
       wantedBy = [ "sockets.target" "strongswan-swanctl.service" ];
       before = [ "strongswan-swanctl.service" ];
       listenDatagrams = [ "${own}:4510" ];
+      # What charon sends while handover restarts waits here: the default, 208 KiB, holds a few hundred messages.
+      socketConfig.ReceiveBuffer = "64M";
     };
     systemd.services.handover = {
       wantedBy = [ "multi-user.target" "strongswan-swanctl.service" ];
