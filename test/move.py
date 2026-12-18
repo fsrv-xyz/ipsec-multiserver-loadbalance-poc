@@ -1,3 +1,5 @@
+import json
+
 for old, new in ((vpnk1, vpnk2), (vpnk2, vpnk3), (vpnk3, vpnk1)):
     with subtest(f"{old.name}-{new.name}"):
         # client1 over IPv6 and client4 over IPv4 keep their SAs; client2 at vpnk1 notices nothing. Their next
@@ -132,6 +134,17 @@ with subtest("roam"):
     moved(vpnk3, vpnk2, (client1, client4))
     unslow(vpnk3, 1)
     carries_on()
+
+def rekey(sa, field):
+    for client in (client1, client4):
+        ping(client, 500)
+    time.sleep(1)
+    for client in (client1, client4):
+        before = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
+        client.succeed(f"swanctl --rekey {sa}")
+        client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{before}'")
+    for client in (client1, client4):
+        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
 
 with subtest("rekey"):
     # New SPIs travel encrypted: the router learns them from spis only. Between the rekeys of the IKE and the CHILD

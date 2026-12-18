@@ -1,3 +1,5 @@
+import json
+
 with subtest("tcp-load"):
     # TCP as fast as it goes, down to client1 and up from client4, while both go round the VPNKs: both connections
     # last, and no packet is dropped for want of an SA or policy. A ping would share the ESP flow with the TCP data, and
@@ -89,16 +91,6 @@ with subtest("no-ready"):
     vpnk2.fail(f"ip xfrm policy | grep -F -e '{vip[client1]}/' -e '{vip4[client1]}/'")
     connected(vpnk1, client1)
     unchanged(before)
-
-def begin(old, client, new):
-    old.succeed(
-        f"rm -f /tmp/move; systemd-run --collect -E PATH=$PATH sh -c"
-        f" 'handover move {client.name} [2001:db8:3::1{new.name[-1]}]:4712 >/tmp/move 2>&1; echo $? >>/tmp/move'"
-    )
-
-def ended(old):
-    old.wait_until_succeeds("test -s /tmp/move && tail -1 /tmp/move | grep -qx '[0-9]*'", timeout=120)
-    return int(old.succeed("tail -1 /tmp/move"))
 
 def mute(vpnk, port):
     # Drops the data vpnk sends on its handover connection that has port at one end; segments without data pass. The

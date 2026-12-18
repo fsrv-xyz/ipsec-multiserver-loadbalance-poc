@@ -1,5 +1,4 @@
 import ipaddress
-import json
 import re
 import struct
 import time
@@ -38,29 +37,38 @@ def steer(client, vpnk):
     mark = 100 + int(vpnk.name[-1])
     return f"bpftool map update pinned {clients_map} key hex {key(address[client])} value {mark} 0 0 0"
 
+def listed(client):
+    # A VPNK's line for the client's IKE SA: by its tunnel address, or by name for a route-based client, which has none.
+    if client in routed_clients:
+        return f"{sas} --ike {client.name}"
+    return f"{sas} | grep -F '{vip[client]}'"
+
 def holds(client):
-    return f"{sas} | grep -qF '{vip[client]}'"
+    return f"{listed(client)} | grep -q uniqueid="
+
+def if_id(vpnk, client):
+    return 10 * int(vpnk.name[-1]) + 1 + sorted(c.name for c in routed_clients).index(client.name)
 
 def routed(vpnk, client):
     n = vpnk.name[-1]
     return (
-        f"ip -6 route show {vip[client]} | grep -qF 'via 2001:db8:3::1{n} '"
-        f" && ip -4 route show {vip4[client]} | grep -qF 'via 10.0.3.1{n} '"
+        f"ip -6 route show {net[client]} | grep -qF 'via 2001:db8:3::1{n} '"
+        f" && ip -4 route show {net4[client]} | grep -qF 'via 10.0.3.1{n} '"
     )
 
 def connected(vpnk, client):
     vpnk.wait_until_succeeds(holds(client))
-    client.wait_until_succeeds(
-        f"test $({sas} | grep -c state=ESTABLISHED) = 1"
+    own = "" if client in routed_clients else (
         f" && {sas} | grep -F 'local-vips=[' | grep -F '{vip[client]}' | grep -qF '{vip4[client]}'"
     )
+    client.wait_until_succeeds(f"test $({sas} | grep -c state=ESTABLISHED) = 1" + own)
     intern.wait_until_succeeds(routed(vpnk, client))
     client.succeed(f"ping -c 1 -W 2 -I {vip4[client]} 10.0.3.1")
 
 def connects(vpnk, client):
     connected(vpnk, client)
     # A new SA takes the VPNK's own range of inbound ESP SPIs, 0xn0000000 to 0xnfffffff.
-    vpnk.succeed(f"{sas} | grep -F '{vip[client]}' | grep -q 'spi-in={vpnk.name[-1]}'")
+    vpnk.succeed(f"{listed(client)} | grep -q 'spi-in={vpnk.name[-1]}'")
 
 def steered(vpnk, client):
     outbound = client.succeed(f"{sas} | grep -o 'spi-out=[0-9a-f]*'").strip().removeprefix("spi-out=")
@@ -88,8 +96,21 @@ def move(old, new, client):
     old.fail(holds(client))
     # Nothing of the client left at old: no ESP SA, no policy, no route.
     old.fail("ip xfrm state | grep" + "".join(f" -e 'spi 0x{spi}'" for spi in ours))
-    old.fail(f"ip xfrm policy | grep -F -e '{vip[client]}/' -e '{vip4[client]}/'")
-    old.fail(f"ip route show table 100 | grep -F -e '{vip[client]} ' -e '{vip4[client]} '")
+    if client in routed_clients:
+        old.fail(f"ip xfrm policy | grep -qw 'if_id {hex(if_id(old, client))}'")
+    else:
+        old.fail(f"ip xfrm policy | grep -F -e '{vip[client]}/' -e '{vip4[client]}/'")
+    old.fail(f"ip route show table 100 | grep -F -e '{net[client]} ' -e '{net4[client]} '")
+
+def begin(old, client, new):
+    old.succeed(
+        f"rm -f /tmp/move; systemd-run --collect -E PATH=$PATH sh -c"
+        f" 'handover move {client.name} [2001:db8:3::1{new.name[-1]}]:4712 >/tmp/move 2>&1; echo $? >>/tmp/move'"
+    )
+
+def ended(old):
+    old.wait_until_succeeds("test -s /tmp/move && tail -1 /tmp/move | grep -qx '[0-9]*'", timeout=120)
+    return int(old.succeed("tail -1 /tmp/move"))
 
 def holders(client):
     return [vpnk for vpnk in vpnks if vpnk.execute(holds(client))[0] == 0]
@@ -159,17 +180,6 @@ def moved(old, new, movers, others=()):
     for client in movers:
         move(old, new, client)
     unchanged(before)
-
-def rekey(sa, field):
-    for client in (client1, client4):
-        ping(client, 500)
-    time.sleep(1)
-    for client in (client1, client4):
-        before = client.succeed(f"{sas} | grep -o '{field}=[0-9a-f]*'").strip()
-        client.succeed(f"swanctl --rekey {sa}")
-        client.wait_until_succeeds(f"{sas} | grep -o '{field}=[0-9a-f]*' | grep -qvxF '{before}'")
-    for client in (client1, client4):
-        assert lost(client) <= 50, f"{client.name} lost more than 500 ms"
 
 def fill(marks):
     for i, mark in enumerate(marks):

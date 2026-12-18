@@ -26,6 +26,8 @@
           move-prod = import ./test/move.nix { prod = true; };
           faults = import ./test/faults.nix { };
           faults-prod = import ./test/faults.nix { prod = true; };
+          route = ./test/route.nix;
+          scale = ./test/scale.nix;
         };
     };
 }
