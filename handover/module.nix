@@ -43,17 +43,27 @@ in
       }
     '';
 
-    # Before charon, to record every SA from its start.
+    # Before charon, to record every SA from its start. The socket keeps what the plugin sends while handover restarts:
+    # the plugin sends nothing twice.
+    systemd.sockets.handover = {
+      wantedBy = [ "sockets.target" "strongswan-swanctl.service" ];
+      before = [ "strongswan-swanctl.service" ];
+      listenDatagrams = [ "${own}:4510" ];
+    };
     systemd.services.handover = {
       wantedBy = [ "multi-user.target" "strongswan-swanctl.service" ];
+      requires = [ "handover.socket" ];
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" "handover.socket" ];
       before = [ "strongswan-swanctl.service" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
-        ExecStart = "${handover}/bin/handover -ha ${own}:4510 -charon ${charon}:4510 -listen ${cfg.listen}";
+        ExecStart = "${handover}/bin/handover -charon ${charon}:4510 -listen ${cfg.listen}";
         Restart = "always";
         RestartSec = 1;
+        # Its records, kept across its restarts: they hold while charon runs.
+        RuntimeDirectory = "handover";
+        RuntimeDirectoryPreserve = true;
       };
     };
   };

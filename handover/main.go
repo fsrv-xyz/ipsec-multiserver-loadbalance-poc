@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
@@ -37,6 +38,9 @@ import (
 const (
 	control = "/run/handover.sock"
 	fifo    = "/var/run/charon.ha"
+	// What handover keeps for its restart: a file per lineage and took.
+	state    = "/run/handover"
+	tookFile = state + "/took"
 	// What the source may still encrypt until the routers send the client's packets to the target: the client drops
 	// whatever arrives below the highest sequence number it has seen, less its replay window.
 	seqMargin = 1 << 20
@@ -77,14 +81,13 @@ func main() {
 		move(os.Args[2], os.Args[3])
 		return
 	}
-	ha := flag.String("ha", "", "host:port the ha plugin sends to")
 	charon := flag.String("charon", "", "host:port the ha plugin receives on")
 	listen := flag.String("listen", "", "host:port the other VPNKs' handover pass SAs to")
 	flag.Parse()
 	if flag.NArg() != 0 {
-		log.Fatal("usage: handover -ha host:port -charon host:port -listen host:port | handover move <ike> <host:port>")
+		log.Fatal("usage: handover -charon host:port -listen host:port | handover move <ike> <host:port>")
 	}
-	serve(*ha, *charon, *listen)
+	serve(*charon, *listen)
 }
 
 func move(ike, to string) {
@@ -143,24 +146,40 @@ type daemon struct {
 	vici *vici.Session
 	// Takes waiting for their commit, true once their source asked whether it took the SA: no commit activates it then.
 	pending map[ikeID]bool
-	// When each SA taken here was activated: until its source can no longer ask, as the SA may since have been handed
-	// on or rekeyed.
-	took map[ikeID]time.Time
+	// When each SA taken here was activated, by its IKE SA's SPIs in hex: until its source can no longer ask, as the SA
+	// may since have been handed on or rekeyed.
+	took map[string]time.Time
 }
 
-func serve(ha, charon, listen string) {
-	d := &daemon{store: store{sas: map[ikeID]*lineage{}}, pending: map[ikeID]bool{}, took: map[ikeID]time.Time{}}
+func serve(charon, listen string) {
+	d := &daemon{
+		store:   store{sas: map[ikeID]*lineage{}, dir: state},
+		pending: map[ikeID]bool{},
+		took:    map[string]time.Time{},
+	}
+	if err := d.store.load(); err != nil {
+		log.Fatal(err)
+	}
+	if data, err := os.ReadFile(tookFile); err == nil {
+		if err := json.Unmarshal(data, &d.took); err != nil {
+			log.Fatal(err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		log.Fatal(err)
+	}
 	var err error
 	if d.charon, err = net.ResolveUDPAddr("udp", charon); err != nil {
 		log.Fatal(err)
 	}
-	local, err := net.ResolveUDPAddr("udp", ha)
+	// From systemd's socket unit, which holds what the ha plugin sends while handover restarts.
+	if os.Getenv("LISTEN_FDS") != "1" {
+		log.Fatal("no socket for the ha plugin's messages from systemd")
+	}
+	conn, err := net.FilePacketConn(os.NewFile(3, "ha"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if d.ha, err = net.ListenUDP("udp", local); err != nil {
-		log.Fatal(err)
-	}
+	d.ha = conn.(*net.UDPConn)
 	if err := detourRules(); err != nil {
 		log.Fatal(err)
 	}
@@ -426,7 +445,8 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 	err := d.locked(func() (err error) {
 		if sa, err = d.recreate(t); err == nil {
 			d.pending[t.IKE] = false
-			delete(d.took, t.IKE)
+			delete(d.took, hex.EncodeToString(t.IKE[:]))
+			d.saveTook()
 		}
 		return err
 	})
@@ -454,15 +474,26 @@ func (d *daemon) take(dec *json.Decoder, enc *json.Encoder) error {
 				delete(d.took, id)
 			}
 		}
-		d.took[t.IKE] = time.Now()
+		d.took[hex.EncodeToString(t.IKE[:])] = time.Now()
+		d.saveTook()
 		return nil
 	})
+}
+
+func (d *daemon) saveTook() {
+	data, err := json.Marshal(d.took)
+	if err == nil {
+		err = write(tookFile, data)
+	}
+	if err != nil {
+		log.Print(err)
+	}
 }
 
 // holds tells a source whose commit went unanswered whether this target activated the SA. If not yet, it will not:
 // the passive copy goes once the source has its own back, as the detour sends here until then.
 func (d *daemon) holds(t transfer) error {
-	if _, ok := d.took[t.IKE]; ok {
+	if _, ok := d.took[hex.EncodeToString(t.IKE[:])]; ok {
 		return nil
 	}
 	if asked, ok := d.pending[t.IKE]; ok && !asked {

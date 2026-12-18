@@ -165,6 +165,28 @@ with subtest("handed-on-before-asked"):
     unchanged(before)
     move(vpnk3, vpnk2, client1)
 
+with subtest("target-restart"):
+    # vpnk3's answer to vpnk2's commit is lost, and its handover is killed once it activated client1: started over, it
+    # answers vpnk2's question from what it kept, that it took client1, and vpnk2 finishes.
+    slow(vpnk2, 4712, "2s")
+    before = {client1: client1.succeed(spi)}
+    ours = spis_of(client1)
+    initiator = client1.succeed(f"{sas} | grep -o 'initiator-spi=[0-9a-f]*' | cut -d= -f2").strip()
+    ping(client1, 5000)
+    time.sleep(1)
+    begin(vpnk2, client1, vpnk3)
+    vpnk2.wait_until_succeeds("ip -6 route show table 210 | grep -q .")
+    mute(vpnk3, connection_port(vpnk3))
+    unslow(vpnk2, 3)
+    vpnk3.wait_until_succeeds(f"grep -qF {initiator} /run/handover/took")
+    vpnk3.succeed("systemctl kill -s KILL handover")
+    assert ended(vpnk2) == 0, vpnk2.succeed("cat /tmp/move")
+    vpnk3.succeed("nft delete table inet mute")
+    connected(vpnk3, client1)
+    gone(vpnk2, client1, ours)
+    unchanged(before)
+    move(vpnk3, vpnk2, client1)
+
 with subtest("lost-commit"):
     # vpnk2's commit never reaches vpnk3: vpnk3 drops its copy, and vpnk2, told so, keeps client1, active. vpnk3's
     # answer that it is ready takes 2 s, for the commit to be muted before.
@@ -278,17 +300,15 @@ with subtest("reauth-elsewhere"):
     gone(vpnk3, client1, ours)
 
 with subtest("handover-restart"):
-    # handover on vpnk2 starts over and has no record of client1's SAs: it refuses to hand them over, and client1 stays,
-    # active. Once client1 authenticates anew, vpnk2 has a record of its SAs again.
+    # handover on vpnk2 stands still while client1 rekeys its CHILD SA, then starts over: it takes up its record of
+    # client1's SAs and the rekey's messages, which the socket kept, and hands client1 over.
+    vpnk2.succeed("systemctl kill -s STOP handover")
+    replaced = client1.succeed(f"{sas} | grep -o 'spi-in=[0-9a-f]*'").strip()
+    client1.succeed("swanctl --rekey --child vpn")
+    client1.wait_until_succeeds(f"{sas} | grep -o 'spi-in=[0-9a-f]*' | grep -qvxF '{replaced}'")
+    client1.wait_until_succeeds(f"test $({sas} | grep -o spi-in= | wc -l) = 1")
     vpnk2.succeed("systemctl restart handover")
-    vpnk2.wait_until_succeeds("test -S /run/handover.sock")
-    before = {client1: client1.succeed(spi)}
-    ping(client1, 500)
-    time.sleep(1)
-    vpnk2.fail("handover move client1 '[2001:db8:3::13]:4712'")
-    vpnk2.succeed(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
-    unchanged(before)
-    reauth(client1)
+    vpnk2.wait_until_succeeds("ss -Hlx | grep -qF /run/handover.sock")
     moved(vpnk2, vpnk3, (client1,))
 
 with subtest("soak"):
