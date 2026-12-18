@@ -291,9 +291,6 @@ Ad hoc, outside the test (2026-12-16, one run each):
   client1 kept its IKE SA, vpnk2 and vpnk3 held nothing afterwards. 60 of 10580 pings were lost, all within 40 ms after
   a rekey while client1 was at vpnk2; 20 rekeys at vpnk1 without handovers lost none. steer now sends such new SPIs
   by their label.
-- **`concurrent` lost one ping** of client4 out of 3000 once in nine runs, with no IKE or xfrm error logged; not
-  followed up. In CI on 2026-12-18 it lost one in `move` (client4) and in `move-prod` (client2, which does not move)
-  and none when both jobs ran again.
 - **TCP filling the link**, about 400 Mbit/s down to client1 and 550 up from client4, through six handovers: no
   packet dropped by IPsec, but the retransmits rose from 1607 to 2699 down and from 1406 to 1928 up (1780 to 2484 and
   1353 to 1788 in a second run), the handovers reordering what the source and the target forward. The connections

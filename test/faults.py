@@ -133,6 +133,7 @@ with subtest("lost-commit-answer"):
     connected(vpnk2, client1)
     gone(vpnk1, client1, ours)
     unchanged(before)
+    restore(vpnk1)
 
 with subtest("handed-on-before-asked"):
     # vpnk2's answer to vpnk1's commit is lost, and before vpnk1 asks, vpnk2 hands client1 on to vpnk3: vpnk2 still
@@ -155,6 +156,7 @@ with subtest("handed-on-before-asked"):
     connected(vpnk3, client1)
     gone(vpnk1, client1, ours)
     unchanged(before)
+    restore(vpnk1)
     move(vpnk3, vpnk2, client1)
 
 with subtest("target-restart"):
@@ -177,6 +179,7 @@ with subtest("target-restart"):
     connected(vpnk3, client1)
     gone(vpnk2, client1, ours)
     unchanged(before)
+    restore(vpnk2)
     move(vpnk3, vpnk2, client1)
 
 with subtest("lost-commit"):
@@ -197,6 +200,7 @@ with subtest("lost-commit"):
     vpnk2.succeed(f"{sas} | grep -F '{vip[client1]}' | grep -q state=ESTABLISHED")
     vpnk2.fail("ip -6 route show table 210 | grep -q .")
     unchanged(before)
+    restore(vpnk3)
 
 with subtest("two-children"):
     # client1 has a second CHILD SA, for intern's IPv6 address alone: vpnk2 hands both over, and the pings through
@@ -239,6 +243,7 @@ with subtest("roam-back"):
     slow(vpnk1, 4712, "300ms")
     moved(vpnk1, vpnk2, (client1,))
     unslow(vpnk1, 1)
+    restore(vpnk1)
 
 def reauth(client):
     ike = client.succeed(f"{sas} | grep -o 'initiator-spi=[0-9a-f]*'").strip()

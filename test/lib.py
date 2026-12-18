@@ -170,6 +170,9 @@ def slow(vpnk, port, delay):
 def unslow(vpnk, wait):
     vpnk.succeed("tc qdisc change dev inside parent 1:3 handle 30: netem delay 0ms")
     time.sleep(wait)
+
+def restore(vpnk):
+    # Swapping the root qdisc drops what the device sends meanwhile: only once the pings are through.
     vpnk.succeed("tc qdisc del dev inside root")
 
 def moved(old, new, movers, others=()):

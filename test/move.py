@@ -33,7 +33,10 @@ with subtest("refused"):
 
 with subtest("concurrent"):
     # vpnk1 hands client1 and client4 over at once. Then, over inside links slowed to 300 ms, vpnk2 hands client1 to
-    # vpnk1 while vpnk1 hands client4 to vpnk2: neither waits for the other, and no SA ends up active twice.
+    # vpnk1 while vpnk1 hands client4 to vpnk2: neither waits for the other, and no SA ends up active twice. netem goes
+    # in before the pings, for the same reason restore() waits for them.
+    for vpnk in (vpnk1, vpnk2):
+        vpnk.succeed("tc qdisc add dev inside root netem delay 0ms")
     before = {client: client.succeed(spi) for client in (client1, client2, client4)}
     for client in before:
         ping(client, 3000)
@@ -41,16 +44,14 @@ with subtest("concurrent"):
     together([(vpnk1, client1, vpnk2), (vpnk1, client4, vpnk2)])
     move(vpnk2, vpnk1, client4)
     for vpnk in (vpnk1, vpnk2):
-        vpnk.succeed("tc qdisc add dev inside root netem delay 300ms")
+        vpnk.succeed("tc qdisc change dev inside root netem delay 300ms")
     together([(vpnk2, client1, vpnk1), (vpnk1, client4, vpnk2)])
-    # Deleting netem drops what it holds back: first let it empty.
     for vpnk in (vpnk1, vpnk2):
         vpnk.succeed("tc qdisc change dev inside root netem delay 0ms")
-    time.sleep(1)
-    for vpnk in (vpnk1, vpnk2):
-        vpnk.succeed("tc qdisc del dev inside root")
     move(vpnk2, vpnk1, client4)
     unchanged(before)
+    for vpnk in (vpnk1, vpnk2):
+        restore(vpnk)
 
 with subtest("load"):
     # 5 Mbit/s of UDP each way, into client1 and out of client4, while both go round the VPNKs: no datagram lost, no
@@ -112,6 +113,7 @@ with subtest("slow-bgp"):
     move(vpnk1, vpnk2, client1)
     unchanged(before)
     unslow(vpnk1, 4)
+    restore(vpnk1)
     move(vpnk2, vpnk1, client1)
 
 with subtest("roam"):
@@ -133,6 +135,7 @@ with subtest("roam"):
     slow(vpnk3, 4712, "300ms")
     moved(vpnk3, vpnk2, (client1, client4))
     unslow(vpnk3, 1)
+    restore(vpnk3)
     carries_on()
 
 def rekey(sa, field):
