@@ -180,6 +180,7 @@ func serve(charon, listen string) {
 		log.Fatal(err)
 	}
 	d.ha = conn.(*net.UDPConn)
+	d.drain()
 	if err := detourRules(); err != nil {
 		log.Fatal(err)
 	}
@@ -230,20 +231,35 @@ func accept(l net.Listener, limit time.Duration, handle func(*json.Decoder, *jso
 func (d *daemon) record() {
 	buf := make([]byte, 1<<16)
 	for {
-		n, from, err := d.ha.ReadFromUDP(buf)
-		if err != nil {
+		if err := d.receive(buf); err != nil {
 			log.Fatal(err)
 		}
-		if !from.IP.Equal(d.charon.IP) || from.Port != d.charon.Port {
-			continue
-		}
-		m, err := parse(bytes.Clone(buf[:n]))
-		if err != nil {
-			log.Print(err)
-			continue
-		}
-		d.store.add(m)
 	}
+}
+
+// drain records what the socket held while handover was down, before a move or a transfer may read the records.
+func (d *daemon) drain() {
+	buf := make([]byte, 1<<16)
+	for d.ha.SetReadDeadline(time.Now().Add(100*time.Millisecond)) == nil && d.receive(buf) == nil {
+	}
+	d.ha.SetReadDeadline(time.Time{})
+}
+
+func (d *daemon) receive(buf []byte) error {
+	n, from, err := d.ha.ReadFromUDP(buf)
+	if err != nil {
+		return err
+	}
+	if !from.IP.Equal(d.charon.IP) || from.Port != d.charon.Port {
+		return nil
+	}
+	m, err := parse(bytes.Clone(buf[:n]))
+	if err != nil {
+		log.Print(err)
+		return nil
+	}
+	d.store.add(m)
+	return nil
 }
 
 // locked runs f with charon to itself.
@@ -614,6 +630,9 @@ func (d *daemon) withdraw(sa ikeSA) error {
 			case e := <-events:
 				ike, _ := e.Message.Get(sa.name).(*vici.Message)
 				if e.Message.Get("up") != "yes" && str(ike, "uniqueid") == sa.uid {
+					// charon raises the event before it has checked the SA in and closed its FIFO, which drops a
+					// command written meanwhile: listing waits for the checkin.
+					d.list(sa.name)
 					return true
 				}
 			case <-timeout:

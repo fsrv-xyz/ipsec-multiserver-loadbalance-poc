@@ -270,7 +270,7 @@ Measured in two local runs (2026-12-18): no ping lost in the six handovers of th
 `scale`: loader stands for 200 clients, a connection each (`load1` to `load200`) with an address from a pool of its
 own, as production's VPNKs have a connection per profile. All connect to vpnk1, then vpnk1 hands them over to vpnk2 at
 once, 200 requests on `handover`'s control socket: afterwards all are at vpnk2, none at vpnk1, none passive anywhere,
-and the router steers every SPI to vpnk2. In a local run (2026-12-18) that took 194 s, see the limits.
+and the router steers every SPI to vpnk2. In a local run (2026-12-18) that took 26 s.
 
 Measured in pings at 10 ms (KVM, 2026-12-16, three runs):
 
@@ -342,7 +342,8 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   SAs on a VPNK.
 - **`handover` keeps its records in `/run/handover`.** After a reboot it knows only the SAs it saw begin since. A
   restart that outlasts what the socket's receive buffer holds loses charon's messages meanwhile, and a `handover`
-  killed in the middle of a move leaves the SA passive at the source, or its detour in place.
+  killed in the middle of a move leaves the SA passive at the source, its detour in place, or a passive copy at the
+  target.
 - **The source's last packets must reach the client before the target's first.** The detour sees to it, unless a queue
   toward the router on the source is so long that the target's packets, the longer way round, overtake it. With TCP
   filling the link of a GitHub runner, client1 once dropped 32 packets as replayed in six handovers, presumably so.
@@ -379,8 +380,6 @@ route at every CHILD SA down (`reauth`, 1401 of 1500 pings lost).
   the bucket sends it: elsewhere than the VPNK holding the SA, pings are lost until BGP has followed, about 1 s.
 - **Not tested:** clients other than strongSwan's and libreswan, such as those of Windows, macOS, iOS and Android,
   which no NixOS VM runs.
-- **Many moves at once take about 1 s each.** charon's ha FIFO drops a command written while it acts on another, and
-  `handover` repeats it after 1 s: in `scale`, 188 of 200 `w` repeated, 194 s for the 200 moves.
 - **Every VPNK needs the same version of `handover`.** A target from before the question after an unanswered commit
   would take the question for a transfer of the SA it already has active, fail to recreate it and delete it.
 - **After an address change, strongSwan's client sends new connections outside the tunnel.** charon's route in table
